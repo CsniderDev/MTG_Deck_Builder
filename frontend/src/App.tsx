@@ -4,11 +4,11 @@ import DeckForm from './components/DeckForm';
 import DeckResult from './components/DeckResult';
 import { buildDeck, fetchHealth, revampDeck, fetchBannedListAndGamechangers } from './api';
 import type {
-  BuildDeckPayload,
   DeckFormMode,
+  DeckFormValues,
   DeckSubstitution,
   DeckResponse,
-  ExistingDeckActionPayload,
+  ExistingDeckFormValues,
   HealthStatus,
   MagicCard,
 } from './types';
@@ -17,8 +17,8 @@ const TRAILING_SET_CODE_RE = /\s*(?:\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])(?
 const TRAILING_COLLECTOR_NUMBER_RE = /\s+[0-9]+[A-Za-z]?(?:\s*[*★☆])*\s*$/;
 
 type DeckSession =
-  | { mode: 'build'; values: BuildDeckPayload }
-  | { mode: 'existing'; values: ExistingDeckActionPayload };
+  | { mode: 'build'; values: DeckFormValues }
+  | { mode: 'existing'; values: ExistingDeckFormValues };
 
 function deckIdentitySignature(deck: DeckResponse): string {
   /** Build a stable signature for the actual deck contents, ignoring version/notes/explanation metadata. */
@@ -179,8 +179,8 @@ export default function App(): React.ReactElement {
   const [newDeck, setNewDeck] = useState<DeckResponse | null>(null);
   const [previousLibraryForCurrentDeck, setPreviousLibraryForCurrentDeck] = useState<MagicCard[] | null>(null);
   const [workflow, setWorkflow] = useState<DeckFormMode>('build');
-  const [buildFormState, setBuildFormState] = useState<BuildDeckPayload | null>(null);
-  const [existingFormState, setExistingFormState] = useState<ExistingDeckActionPayload | null>(null);
+  const [buildFormState, setBuildFormState] = useState<DeckFormValues | null>(null);
+  const [existingFormState, setExistingFormState] = useState<ExistingDeckFormValues | null>(null);
   const [session, setSession] = useState<DeckSession | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [revamping, setRevamping] = useState<boolean>(false);
@@ -198,39 +198,29 @@ export default function App(): React.ReactElement {
       target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     });
   }, [newDeck]);
-  const [bannedList, setBannedList] = useState<string[]>([]);
-  const [gamechangers, setGamechangers] = useState<string[]>([]);
+  // Live banned / game-changer lists, sent with every build and revision. If the fetch
+  // fails they stay empty and the server falls back to its bundled game-changer list.
+  const [rulesLists, setRulesLists] = useState<{ banned_list: string[]; gamechangers: string[] }>({
+    banned_list: [],
+    gamechangers: [],
+  });
 
   useEffect(() => {
-
-    if (!bannedList?.length || !gamechangers?.length) {
-      fetchBannedListAndGamechangers()
-        .then((data) => {
-          setBannedList(data.banned_list || []);
-          setGamechangers(data.gamechangers || []);
-          localStorage.setItem('mtg_banned_list', JSON.stringify(data.banned_list || []));
-          localStorage.setItem('mtg_gamechangers', JSON.stringify(data.gamechangers || []));
-        })
-        .catch(() => {
-          setBannedList([]);
-          setGamechangers([]);
-        });
-    } else {
-      setBannedList(bannedList);
-      setGamechangers(gamechangers);
-    }
+    fetchBannedListAndGamechangers()
+      .then(setRulesLists)
+      .catch(() => undefined);
     fetchHealth()
       .then(setHealth)
       .catch(() => setHealth({ status: 'unreachable', llm_enabled: false }));
   }, []);
 
-  async function handleBuild(values: BuildDeckPayload): Promise<void> {
+  async function handleBuild(values: DeckFormValues): Promise<void> {
     /** Submit the standard build-from-commander workflow to the backend. */
     setLoading(true);
     setError('');
     setBuildFormState(values);
     try {
-      const result = await buildDeck(values);
+      const result = await buildDeck({ ...values, ...rulesLists });
       setNewDeck(result);
       setPreviousLibraryForCurrentDeck(null);
       setSession({ mode: 'build', values });
@@ -241,7 +231,7 @@ export default function App(): React.ReactElement {
     }
   }
 
-  async function handleExistingDeckAction(values: ExistingDeckActionPayload): Promise<void> {
+  async function handleExistingDeckAction(values: ExistingDeckFormValues): Promise<void> {
     /** Submit a pasted decklist plus requested changes through the revamp endpoint. */
     setLoading(true);
     setError('');
@@ -254,8 +244,8 @@ export default function App(): React.ReactElement {
         secondary_commander: values.secondary_commander,
         bracket: values.bracket,
         prompt: values.prompt,
-        gamechangers: values.gamechangers,
-        banned_list: values.banned_list,
+        ...rulesLists,
+        turnstile_token: values.turnstile_token,
         previous_version: 0,
         previous_decklist: previousDecklist,
         change_request: values.prompt,
@@ -271,7 +261,7 @@ export default function App(): React.ReactElement {
     }
   }
 
-  async function handleFormSubmit(values: BuildDeckPayload | ExistingDeckActionPayload): Promise<void> {
+  async function handleFormSubmit(values: DeckFormValues | ExistingDeckFormValues): Promise<void> {
     /** Route the shared form submission to the correct workflow handler. */
     if ('decklist_text' in values) {
       await handleExistingDeckAction(values);
@@ -293,8 +283,7 @@ export default function App(): React.ReactElement {
         secondary_commander: session.values.secondary_commander,
         bracket: session.values.bracket,
         prompt: session.values.prompt,
-        gamechangers,
-        banned_list: bannedList,
+        ...rulesLists,
         turnstile_token: turnstileToken,
         previous_version: newDeck.version,
         previous_decklist: toCompactDecklistPayload(newDeck.decklist),

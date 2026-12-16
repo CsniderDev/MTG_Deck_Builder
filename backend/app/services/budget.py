@@ -13,6 +13,7 @@ from typing import Any, Iterable, Optional
 
 from ..models.schemas import MagicCard
 from .card_pool import BASIC_BY_COLOR, PoolCard, _to_deck_card
+from .card_pool import BASIC_NAMES as _BASIC_NAMES, is_land as _is_land
 
 # Anything below this can't buy 99 cards, so a smaller number is not a budget.
 MIN_BUDGET = 10.0
@@ -24,7 +25,6 @@ MIN_CARD_CAP = 1.0
 # Price assumed for a basic land before it is hydrated.
 BASIC_PRICE_ESTIMATE = 0.30
 
-_BASIC_NAMES = {*BASIC_BY_COLOR.values(), "Wastes"}
 _NUMBER = r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(k\b)?"
 _PATTERNS = [
     re.compile(r"\$\s*" + _NUMBER, re.IGNORECASE),  # $100, $ 1,500, $1k
@@ -150,12 +150,6 @@ _CATEGORY_ROLES = {
     "synergy": "synergy",
     "land": "land",
 }
-
-
-def _is_land(card: MagicCard) -> bool:
-    if card.name in _BASIC_NAMES:
-        return True
-    return "Land" in (card.type_line or "").split("//")[0]
 
 
 # Rough role guesses from rules text, for cards with no pool role or useful category

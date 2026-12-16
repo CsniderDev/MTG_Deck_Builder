@@ -34,6 +34,28 @@ from .scryfall import ScryfallError
 logger = logging.getLogger(__name__)
 
 BASIC_BY_COLOR = {"W": "Plains", "U": "Island", "B": "Swamp", "R": "Mountain", "G": "Forest"}
+BASIC_NAMES = frozenset({*BASIC_BY_COLOR.values(), "Wastes"})
+
+
+def commander_identity(command_zone: Iterable[dict[str, Any]]) -> set[str]:
+    """The combined color identity of the command-zone cards."""
+    identity: set[str] = set()
+    for commander in command_zone:
+        identity.update(commander.get("color_identity") or [])
+    return identity
+
+
+def is_land(card: MagicCard) -> bool:
+    """Best-effort land check before/after hydration (type line, then name/category).
+
+    Only the front face counts: a "Sorcery // Land" modal card is a spell for land-count
+    purposes, so it can't quietly stand in for one of the deck's 35+ real lands.
+    """
+    if card.name in BASIC_NAMES:
+        return True
+    if card.type_line:
+        return "Land" in card.type_line.split("//")[0]
+    return "land" in (card.category or "").lower()
 
 # Role -> (Scryfall query fragment, how many top results to keep). Searches are
 # sorted by EDHREC popularity across all commanders, so these are proven staples for
@@ -240,6 +262,16 @@ def usd_price(data: dict[str, Any]) -> Optional[float]:
     return None
 
 
+def price_text(data: dict[str, Any]) -> Optional[str]:
+    """A card's displayed USD price, using the same non-foil/foil/etched order as ``usd_price``.
+
+    Keeping display and budget math on one rule means a foil-only card counts toward the
+    budget and also shows in the deck's total price.
+    """
+    price = usd_price(data)
+    return f"{price:.2f}" if price is not None else None
+
+
 def _identity_filter(identity: Iterable[str]) -> str:
     colors = "".join(c for c in "WUBRG" if c in set(identity)).lower()
     return f"id<={colors or 'c'} f:commander"
@@ -290,9 +322,7 @@ async def prefetch_base_searches(
     Run alongside the LLM planning call so these requests (rate-limited to ~2/s) are
     already done when the pool is built.
     """
-    identity: set[str] = set()
-    for commander in command_zone:
-        identity.update(commander.get("color_identity") or [])
+    identity = commander_identity(command_zone)
     for _, _, query, order, direction, limit in _base_searches(identity, _since(today)):
         try:
             await scryfall.search(query, order=order, direction=direction, limit=limit)
@@ -319,9 +349,7 @@ async def build_card_pool(
     cards are dropped unless a role or theme search also found them, so a clone deck
     for a God-themed commander isn't offered a pile of Gods from EDHREC.
     """
-    identity: set[str] = set()
-    for commander in command_zone:
-        identity.update(commander.get("color_identity") or [])
+    identity = commander_identity(command_zone)
     command_zone_names = {(c.get("name") or "").lower() for c in command_zone}
     base = _identity_filter(identity)
     since = _since(today)
@@ -714,7 +742,7 @@ def _to_deck_card(card: PoolCard) -> MagicCard:
         produced_mana=data.get("produced_mana") or [],
         type_line=data.get("type_line"),
         oracle_text=data.get("oracle_text"),
-        price=(data.get("prices") or {}).get("usd"),
+        price=price_text(data),
         colors=data.get("colors") or [],
         color_identity=data.get("color_identity") or [],
     )

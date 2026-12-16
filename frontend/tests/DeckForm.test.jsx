@@ -53,8 +53,6 @@ describe('DeckForm', () => {
       commander: 'Krenko, Mob Boss',
       bracket: 4,
       prompt: 'goblin tribal',
-      gamechangers: [],
-      banned_list: [],
     });
   });
 
@@ -97,8 +95,6 @@ describe('DeckForm', () => {
       commander: 'Atraxa',
       bracket: 2,
       prompt: 'power it down',
-      gamechangers: [],
-      banned_list: [],
       decklist_text: "1 Atraxa, Praetors' Voice\n1 Sol Ring",
     });
   });

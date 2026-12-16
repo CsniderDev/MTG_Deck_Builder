@@ -39,8 +39,22 @@ export function setAccessCode(code: string): void {
   }
 }
 
+async function readJson<T>(response: Response, what: string): Promise<T> {
+  /** Parse a JSON response, turning an error status into an Error with the server's detail. */
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(body.detail || `${what} failed with status ${response.status}`);
+  }
+  return (await response.json()) as T;
+}
+
+function getJson<T>(path: string, what: string, signal?: AbortSignal): Promise<T> {
+  /** GET a backend path and parse the typed JSON response. */
+  return fetch(apiUrl(path), { signal }).then((response) => readJson<T>(response, what));
+}
+
 async function postJson<T>(path: string, body: unknown): Promise<T> {
-  /** Post JSON to the backend and parse the typed JSON response. */
+  /** Post JSON to the backend (with the saved access code) and parse the typed response. */
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const accessCode = getAccessCode();
   if (accessCode) headers['X-Access-Code'] = accessCode;
@@ -49,11 +63,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     headers,
     body: JSON.stringify(body),
   });
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => ({}))) as { detail?: string };
-    throw new Error(detail.detail || `Request failed with status ${response.status}`);
-  }
-  return (await response.json()) as T;
+  return readJson<T>(response, 'Request');
 }
 
 export function buildDeck(payload: BuildDeckPayload): Promise<DeckResponse> {
@@ -66,38 +76,18 @@ export function revampDeck(payload: RevampDeckPayload): Promise<DeckResponse> {
   return postJson<DeckResponse>('/api/decks/revamp', payload);
 }
 
-export async function fetchHealth(): Promise<HealthStatus> {
+export function fetchHealth(): Promise<HealthStatus> {
   /** Check whether the backend is reachable and which LLM (if any) is enabled. */
-  const response = await fetch(apiUrl('/api/health'));
-  if (!response.ok) throw new Error('Health check failed');
-  return (await response.json()) as HealthStatus;
+  return getJson<HealthStatus>('/api/health', 'Health check');
 }
 
 export async function fetchBannedListAndGamechangers(): Promise<{ banned_list: string[]; gamechangers: string[] }> {
-  /** Fetch both static rules lists in parallel for frontend validation and prompts. */
-  const [bannedList, gamechangers] = await Promise.all([
-    fetchBannedList(),
-    fetchGamechangers()
+  /** Fetch both live rules lists in parallel; they are sent with every build/revision. */
+  const [banned, gamechangers] = await Promise.all([
+    getJson<BannedListResponse>('/api/banned', 'Banned list'),
+    getJson<GamechangersResponse>('/api/gamechangers', 'Game-changer list'),
   ]);
-  return { banned_list: bannedList, gamechangers };
-}
-
-export async function fetchBannedList(): Promise<string[]> {
-  /** Fetch the current Commander banned list from the backend. */
-  const response = await fetch(apiUrl('/api/banned'));
-  if (!response.ok) throw new Error('Failed to fetch banned list');
-  const data = (await response.json()) as BannedListResponse;
-  console.log('Fetched banned list:', data);
-  return data.banned_list || [];
-}
-
-export async function fetchGamechangers(): Promise<string[]> {
-  /** Fetch the current Commander game-changer list from the backend. */
-  const response = await fetch(apiUrl('/api/gamechangers'));
-  if (!response.ok) throw new Error('Failed to fetch gamechangers');
-  const data = (await response.json()) as GamechangersResponse;
-  console.log('Fetched gamechangers:', data);
-  return data.gamechangers || [];
+  return { banned_list: banned.banned_list || [], gamechangers: gamechangers.gamechangers || [] };
 }
 
 export interface AutocompleteOptions {
@@ -111,25 +101,15 @@ export async function autocompleteCommanders(
 ): Promise<string[]> {
   /** Fetch commander-name suggestions for the autocomplete input. */
   const params = new URLSearchParams({ q: query, commander_only: String(commanderOnly) });
-  const response = await fetch(apiUrl(`/api/cards/autocomplete?${params.toString()}`), { signal });
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => ({}))) as { detail?: string };
-    throw new Error(detail.detail || `Autocomplete failed with status ${response.status}`);
-  }
-  const body = (await response.json()) as AutocompleteResponse;
+  const body = await getJson<AutocompleteResponse>(`/api/cards/autocomplete?${params}`, 'Autocomplete', signal);
   return body.suggestions || [];
 }
 
-export async function fetchCommanderCompanionOptions(
+export function fetchCommanderCompanionOptions(
   commander: string,
   { signal }: { signal?: AbortSignal } = {},
 ): Promise<CommanderCompanionOptionsResponse> {
   /** Fetch valid secondary commander/background options for a selected commander. */
   const params = new URLSearchParams({ q: commander });
-  const response = await fetch(apiUrl(`/api/cards/commander-options?${params.toString()}`), { signal });
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => ({}))) as { detail?: string };
-    throw new Error(detail.detail || `Commander options failed with status ${response.status}`);
-  }
-  return (await response.json()) as CommanderCompanionOptionsResponse;
+  return getJson<CommanderCompanionOptionsResponse>(`/api/cards/commander-options?${params}`, 'Commander options', signal);
 }

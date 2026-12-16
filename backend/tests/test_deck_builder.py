@@ -6,7 +6,6 @@ from app.services.deck_builder import (
     DeckBuilder,
     DeckBuilderError,
     _enforce_gamechanger_limit,
-    _heuristic_decklist,
     _normalize_decklist,
 )
 
@@ -461,42 +460,6 @@ def test_enforce_gamechanger_limit_unrestricted_for_bracket_4():
     kept = _enforce_gamechanger_limit(raw, bracket=4, notes=notes)
     assert len(kept) == 3
     assert notes == []
-
-
-def test_heuristic_decklist_respects_bracket_2_limit():
-    recommendations = {
-        "Top Cards": [
-            {"name": "Rhystic Study"},
-            {"name": "Smothering Tithe"},
-            {"name": "Mana Drain"},
-            {"name": "Sol Ring"},
-            {"name": "Arcane Signet"},
-            {"name": "Command Tower"},
-        ]
-    }
-    picks = _heuristic_decklist(ATRAXA, recommendations, bracket=2)
-    names = {p["name"] for p in picks}
-    # Brackets 1 and 2 forbid game-changers entirely.
-    assert names.isdisjoint({"Rhystic Study", "Smothering Tithe", "Mana Drain"})
-    assert {"Sol Ring", "Arcane Signet", "Command Tower"}.issubset(names)
-
-
-def test_heuristic_decklist_caps_bracket_3_at_three_gamechangers():
-    recommendations = {
-        "Top Cards": [
-            {"name": "Rhystic Study"},
-            {"name": "Smothering Tithe"},
-            {"name": "Mana Drain"},
-            {"name": "The One Ring"},
-            {"name": "Necropotence"},
-            {"name": "Sol Ring"},
-        ]
-    }
-    picks = _heuristic_decklist(ATRAXA, recommendations, bracket=3)
-    gc_picked = [p["name"] for p in picks if p["name"] in {
-        "Rhystic Study", "Smothering Tithe", "Mana Drain", "The One Ring", "Necropotence"
-    }]
-    assert len(gc_picked) == 3
 
 
 @pytest.mark.asyncio
@@ -1313,3 +1276,16 @@ async def test_plain_requests_skip_the_planning_step_and_keep_the_plan():
     )
     assert llm.plan_revision_calls == 1 and llm.kwargs["direction"] is None
     assert result.plan.strategy == "Copy the commander." and result.plan.theme_queries == ["otag:clone"]
+
+
+@pytest.mark.asyncio
+async def test_revamp_falls_back_to_the_bundled_gamechanger_list():
+    from app.constants import GAMECHANGERS
+
+    llm = _SwapLLM([])
+    builder = DeckBuilder(_PricedScryfall(), _StubEDHRec(), llm)
+    await builder.revamp(
+        RevampDeckRequest(commander="Atraxa", bracket=2, previous_decklist=_own_deck(), change_request="tune it")
+    )
+    # The frontend couldn't fetch the live list: the prompt still names the game-changers.
+    assert llm.kwargs["gamechangers"] == {name.lower() for name in GAMECHANGERS}

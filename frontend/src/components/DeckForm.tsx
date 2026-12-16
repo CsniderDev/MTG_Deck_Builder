@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import CommanderAutocomplete from './CommanderAutocomplete';
 import TurnstileWidget from './TurnstileWidget';
 import { fetchCommanderCompanionOptions } from '../api';
-import type { BracketLevel, BuildDeckPayload, DeckFormMode, ExistingDeckActionPayload } from '../types';
+import type { BracketLevel, DeckFormMode, DeckFormValues, ExistingDeckFormValues } from '../types';
 
 interface BracketOption {
   value: BracketLevel;
@@ -19,9 +19,9 @@ const BRACKETS: ReadonlyArray<BracketOption> = [
 
 export interface DeckFormProps {
   mode?: DeckFormMode;
-  onSubmit: (values: BuildDeckPayload | ExistingDeckActionPayload) => void;
+  onSubmit: (values: DeckFormValues | ExistingDeckFormValues) => void;
   loading?: boolean;
-  initial?: Partial<ExistingDeckActionPayload> | null;
+  initial?: Partial<ExistingDeckFormValues> | null;
 }
 
 export default function DeckForm({ mode = 'build', onSubmit, loading, initial }: DeckFormProps): React.ReactElement {
@@ -78,32 +78,15 @@ export default function DeckForm({ mode = 'build', onSubmit, loading, initial }:
     event.preventDefault();
     if (!commander.trim()) return;
     if (isExistingMode && (!prompt.trim() || !decklistText.trim())) return;
-    const gamechangers = localStorage.getItem('mtg_gamechangers');
-    const bannedList = localStorage.getItem('mtg_banned_list');
-    const gamechangersState = gamechangers ? JSON.parse(gamechangers) : [];
-    const bannedListState = bannedList ? JSON.parse(bannedList) : [];
-    const commonValues = {
+    const commonValues: DeckFormValues = {
       commander: commander.trim(),
       secondary_commander: secondaryCommander.trim() || undefined,
       bracket,
       prompt: prompt.trim(),
-      gamechangers: gamechangersState,
-      banned_list: bannedListState,
       turnstile_token: turnstileToken || undefined,
     };
-    if (isExistingMode) {
-      //remove the commanders from the decklist if they are present on submit
-      let decklistTextTrimmed = decklistText.trim();
-      const commanderRegex = new RegExp(`^\\s*1?\\s*${commander.trim()}\\s*$`, 'im');
-      decklistTextTrimmed = decklistTextTrimmed.replace(commanderRegex, '');
-      if (secondaryCommander.trim()) {
-        const secondaryCommanderRegex = new RegExp(`^\\s*1?\\s*${secondaryCommander.trim()}\\s*$`, 'im');
-        decklistTextTrimmed = decklistTextTrimmed.replace(secondaryCommanderRegex, '');
-      }
-      onSubmit({ ...commonValues, decklist_text: decklistTextTrimmed });
-      return;
-    }
-    onSubmit(commonValues);
+    // Commander lines in a pasted list are dropped when App parses it (parseDecklistText).
+    onSubmit(isExistingMode ? { ...commonValues, decklist_text: decklistText.trim() } : commonValues);
   }
 
   return (

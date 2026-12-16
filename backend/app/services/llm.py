@@ -173,11 +173,6 @@ def _classify_llm_error(exc: Exception) -> str:
     return f"unexpected error calling the model ({type(exc).__name__})"
 
 
-def _budget_block(user_prompt: Optional[str]) -> str:
-    """Budget instructions for a budget stated in free text (empty when none)."""
-    return budget_instructions(parse_budget(user_prompt))
-
-
 class LLMService:
     def __init__(self) -> None:
         """Initialize the configured LLM provider when its API key is set."""
@@ -210,11 +205,6 @@ class LLMService:
     def enabled(self) -> bool:
         """Report whether LLM-backed deck generation is currently available."""
         return self._provider is not None
-
-    @property
-    def provider_name(self) -> Optional[str]:
-        """Report the active provider id ("gemini"/"openai"), or None when disabled."""
-        return self._provider.name if self._provider else None
 
     @property
     def provider_label(self) -> Optional[str]:

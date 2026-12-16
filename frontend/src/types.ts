@@ -46,18 +46,23 @@ export interface DeckSubstitution {
   explanation: string;
 }
 
-export interface BuildDeckPayload {
+/** What the deck form collects; App adds the live rules lists before sending. */
+export interface DeckFormValues {
   commander: string;
   secondary_commander?: string;
   bracket: BracketLevel;
   prompt: string;
-  gamechangers: string[];
-  banned_list: string[];
   turnstile_token?: string;
 }
 
-export interface ExistingDeckActionPayload extends BuildDeckPayload {
+/** Form values for the "start from existing decklist" workflow. */
+export interface ExistingDeckFormValues extends DeckFormValues {
   decklist_text: string;
+}
+
+export interface BuildDeckPayload extends DeckFormValues {
+  gamechangers: string[];
+  banned_list: string[];
 }
 
 export interface RevampDeckPayload extends BuildDeckPayload {

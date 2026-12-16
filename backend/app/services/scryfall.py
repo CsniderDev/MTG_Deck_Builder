@@ -45,10 +45,6 @@ def _scrub_card_lookup_name(name: str) -> str:
     return scrubbed
 
 
-def _is_background_card(card: dict[str, Any]) -> bool:
-    return "background" in (card.get("type_line") or "").lower()
-
-
 def _commander_pairing_mode(card: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
     oracle_text = card.get("oracle_text") or ""
     lower_text = oracle_text.lower()
@@ -142,25 +138,6 @@ class ScryfallClient:
         self._named_cache[cache_key] = card
         return card
 
-    async def resolve_commander(self, name: str) -> dict[str, Any]:
-        """Resolve a name to a Commander-legal commander card object."""
-        card = await self.named(name, fuzzy=True)
-        type_line = (card.get("type_line") or "").lower()
-        oracle = (card.get("oracle_text") or "").lower()
-        legal = True  # (card.get("legalities") or {}).get("commander") == "legal"
-        is_legendary_creature = "legendary" in type_line and "creature" in type_line
-        is_planeswalker_commander = (
-            "planeswalker" in type_line and "can be your commander" in oracle
-        )
-        is_background_partner_pair = False  # single-card resolution only for now
-        if not legal or not (is_legendary_creature or is_planeswalker_commander or is_background_partner_pair):
-            raise ScryfallError(
-                f"{card.get('name', name)!r} is not a valid Commander-legal commander."
-            )
-        return card
-    
-    
-
     async def get_card(self, name: str) -> Optional[dict[str, Any]]:
         """Fetch a single card by exact name first, then fuzzy fallback, then search as last resort."""
         name = _scrub_card_lookup_name(name)
@@ -221,29 +198,29 @@ class ScryfallClient:
                     if len(seen) >= limit:
                         break
             return seen
+        try:
+            data = await self._get("/cards/autocomplete", {"q": query, "include_extras": "false"})
+        except ScryfallError:
+            return []
+        return list((data.get("data") or [])[:limit])
 
     async def resolve_commander(self, name: str) -> dict[str, Any]:
-        """Resolve a name to a Commander-legal commander card object."""
-        # Use our robust get_card instead of the strict named() method
+        """Resolve a name to a card that can lead a Commander deck.
+
+        Uses ``get_card`` (exact, fuzzy, then flavor-name search) so Universes Beyond
+        names resolve. Only a "banned" status is rejected: brand-new cards can read
+        "not_legal" until their set releases, and those should still be buildable.
+        """
         card = await self.get_card(name)
         if not card:
-            raise ScryfallError(
-                f"Could not find card matching {name!r}."
-            )
-
+            raise ScryfallError(f"Could not find card matching {name!r}.")
+        if (card.get("legalities") or {}).get("commander") == "banned":
+            raise ScryfallError(f"{card.get('name', name)!r} is banned in Commander.")
         type_line = (card.get("type_line") or "").lower()
         oracle = (card.get("oracle_text") or "").lower()
-        legal = True#(card.get("legalities") or {}).get("commander") == "legal"
         is_legendary_creature = "legendary" in type_line and "creature" in type_line
-        is_planeswalker_commander = (
-            "planeswalker" in type_line and "can be your commander" in oracle
-        )
-        is_background_partner_pair = False  # single-card resolution only for now
-        
-        if not legal or not (is_legendary_creature or is_planeswalker_commander or is_background_partner_pair):
-            raise ScryfallError(
-                f"{card.get('name', name)!r} is not a valid Commander-legal commander."
-            )
+        if not (is_legendary_creature or "can be your commander" in oracle):
+            raise ScryfallError(f"{card.get('name', name)!r} can't be a commander.")
         return card
 
     async def get_commander_companion_options(self, name: str) -> dict[str, Any]:

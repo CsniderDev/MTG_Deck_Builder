@@ -106,7 +106,7 @@ def test_compact_decklist_for_prompt_keeps_only_core_fields():
 def test_service_disabled_without_key(monkeypatch):
     svc = _service_with_env(monkeypatch, LLM_PROVIDER="gemini")
     assert svc.enabled is False
-    assert svc.provider_name is None
+    assert svc.provider_label is None
 
 
 def test_gemini_selected_by_default(monkeypatch):

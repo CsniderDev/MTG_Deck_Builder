@@ -31,6 +31,8 @@ from ..models.schemas import (
 )
 from .edhrec import EDHRecClient, EDHRecError
 from .card_pool import (
+    BASIC_BY_COLOR as _BASIC_BY_COLOR,
+    BASIC_NAMES as _BASIC_NAMES,
     CardPool,
     assemble_deck,
     build_card_pool,
@@ -42,6 +44,9 @@ from .card_pool import (
     render_theme_candidates,
     sanitize_theme_queries,
     _to_deck_card,
+    commander_identity,
+    is_land as _is_land,
+    price_text,
 )
 from .budget import (
     budget_note,
@@ -62,12 +67,26 @@ logger = logging.getLogger(__name__)
 
 DECK_SIZE = 99  # cards in the 99, commander is tracked separately
 DECK_SIZE_WITH_PARTNER = 98  # max non-commander cards when a partner is present
-_BASIC_BY_COLOR = {"W": "Plains", "U": "Island", "B": "Swamp", "R": "Mountain", "G": "Forest"}
-_BASIC_NAMES = {*_BASIC_BY_COLOR.values(), "Wastes"}
 
 
 class DeckBuilderError(RuntimeError):
     pass
+
+
+def _deck_size(secondary_commander_card: Optional[dict[str, Any]]) -> int:
+    """Cards in the deck besides the command zone (one fewer with a partner/background)."""
+    return DECK_SIZE_WITH_PARTNER if secondary_commander_card else DECK_SIZE
+
+
+def _rules_lists(request: BuildDeckRequest | RevampDeckRequest) -> tuple[set[str], set[str]]:
+    """The request's banned list and game-changer list, lower-cased.
+
+    The frontend sends the live lists; if it couldn't fetch the game-changers, the
+    bundled list is used so bracket limits and prompts still have names to go on.
+    """
+    banned = {name.strip().lower() for name in request.banned_list or [] if name.strip()}
+    gamechangers = {name.strip().lower() for name in request.gamechangers or [] if name.strip()}
+    return banned, gamechangers or {name.lower() for name in GAMECHANGERS}
 
 
 class DeckBuilder:
@@ -154,15 +173,12 @@ class DeckBuilder:
         command_zone = self._combine_command_zone(commander_card, secondary_commander_card)
         command_cards = [c for c in (commander_card, secondary_commander_card) if c]
         identity = set(command_zone.get("color_identity") or [])
-        deck_size = DECK_SIZE_WITH_PARTNER if secondary_commander_card else DECK_SIZE
+        deck_size = _deck_size(secondary_commander_card)
         bracket_desc = BRACKET_DESCRIPTIONS[request.bracket]
         limit = gamechanger_limit(request.bracket)
         has_prompt = bool((request.prompt or "").strip())
         budget = parse_budget(request.prompt)
-        banned_list = set(name.strip().lower() for name in request.banned_list or [])
-        gamechangers = set(name.strip().lower() for name in request.gamechangers or []) or {
-            name.lower() for name in GAMECHANGERS
-        }
+        banned_list, gamechangers = _rules_lists(request)
 
         if has_prompt and not self._llm.enabled:
             raise DeckBuilderError(
@@ -369,11 +385,9 @@ class DeckBuilder:
             [],
             secondary_commander_card,
         )
-        banned_list = set(name.strip().lower() for name in request.banned_list or [])
-        gamechangers = set(name.strip().lower() for name in request.gamechangers or [])
-        recommendations: dict[str, list[dict[str, Any]]] = {}
+        banned_list, gamechangers = _rules_lists(request)
+        deck_size = _deck_size(secondary_commander_card)
         prefetched_cards: dict[str, dict[str, Any]] = {}
-        llm_failed = False
 
         # Keep revisions on the deck's game plan: send the recorded strategy, plus real
         # on-theme candidates from the plan's theme searches so additions fit the deck
@@ -450,7 +464,7 @@ class DeckBuilder:
                     {},
                     pool_queries,
                     banned_list,
-                    gamechangers or {name.lower() for name in GAMECHANGERS},
+                    gamechangers,
                     limit,
                     max_card_price=card_price_cap(budget),
                     avoid_queries=avoid_queries,
@@ -485,7 +499,6 @@ class DeckBuilder:
             direction=direction,
         )
         if llm_result is None:
-            llm_failed = True
             reason = getattr(self._llm, "last_failure_reason", None)
             notes = [
                 "LLM unavailable"
@@ -547,17 +560,17 @@ class DeckBuilder:
             llm_result = _apply_listed_swaps(
                 llm_result,
                 previous_payload,
-                DECK_SIZE_WITH_PARTNER if secondary_commander_card else DECK_SIZE,
+                deck_size,
             )
-            decklist, explanation, source, notes, substitutions = self._materialize(
+            decklist, explanation, notes, substitutions = self._materialize(
                 llm_result,
                 command_zone,
-                {},
                 request.bracket,
                 gamechangers,
                 secondary_commander_card,
                 prefetched_cards,
             )
+            source = "llm"
         decklist = await self._hydrate_cards(decklist, prefetched_cards)
         if llm_result is not None:
             # Only adjust decks the LLM produced; a preserved (failed-revamp) deck is the
@@ -600,7 +613,7 @@ class DeckBuilder:
             )
             decklist = _fit_deck_size(
                 decklist,
-                DECK_SIZE_WITH_PARTNER if secondary_commander_card else DECK_SIZE,
+                deck_size,
                 set(command_zone.get("color_identity") or []),
                 notes,
                 protected=locked,
@@ -689,9 +702,7 @@ class DeckBuilder:
         Replacement basics only get real prices once hydrated, and rebalancing basics
         can shift the total by cents, so the check runs again (at most 3 passes).
         """
-        identity: set[str] = set()
-        for commander in command_cards:
-            identity.update(commander.get("color_identity") or [])
+        identity = commander_identity(command_cards)
         all_swaps: list[tuple[MagicCard, MagicCard]] = []
         total = deck_total(decklist)
         for _ in range(3):
@@ -730,9 +741,7 @@ class DeckBuilder:
         most-played EDHREC spells not already in the deck. The deck size is unchanged;
         ``_balance_basics`` then decides which colors the basics should be.
         """
-        identity: set[str] = set()
-        for commander in command_zone:
-            identity.update(commander.get("color_identity") or [])
+        identity = commander_identity(command_zone)
         lands = _land_count(decklist)
 
         if lands < _MIN_LANDS:
@@ -853,47 +862,25 @@ class DeckBuilder:
             return {}
         return self._edhrec.extract_recommendations(page)
 
+    @staticmethod
     def _materialize(
-        self,
-        llm_result: Optional[dict[str, Any]],
+        llm_result: dict[str, Any],
         commander_card: dict[str, Any],
-        recommendations: dict[str, list[dict[str, Any]]],
         bracket: int,
-        gamechangers: Optional[set[str]] = None,
-        secondary_commander_card: Optional[dict[str, Any]] = None,
-        prefetched_cards: Optional[dict[str, dict[str, Any]]] = None,
-    ) -> tuple[list[MagicCard], str, str, list[str], list[DeckSubstitution]]:
-        """Turn raw LLM or heuristic output into normalized cards plus metadata."""
-        notes: list[str] = []
-        substitutions: list[DeckSubstitution] = []
-        if llm_result and isinstance(llm_result.get("decklist"), list):
-            # The LLM no longer writes oracle text (it was most of its output and slowed
-            # every call); fill it from Scryfall so normalization can still spot
-            # "any number of cards named" cards like Relentless Rats.
-            raw_list = _with_scryfall_text(llm_result["decklist"], prefetched_cards or {})
-            explanation = (llm_result.get("explanation") or "").strip() or "(no explanation provided)"
-            extra_notes = llm_result.get("notes") or []
-            if isinstance(extra_notes, list):
-                notes.extend(str(n) for n in extra_notes)
-            substitutions = _normalize_substitutions(llm_result.get("substitutions"))
-            source = "llm"
-        else:
-            raw_list = _heuristic_decklist(
-                commander_card,
-                recommendations,
-                bracket,
-                gamechangers,
-                secondary_commander_card,
-            )
-            explanation = _heuristic_explanation(commander_card, recommendations)
-            source = "heuristic"
-            notes.append(
-                "Built without an LLM - top EDHREC picks plus a basic-land base were used."
-            )
-
+        gamechangers: set[str],
+        secondary_commander_card: Optional[dict[str, Any]],
+        prefetched_cards: dict[str, dict[str, Any]],
+    ) -> tuple[list[MagicCard], str, list[str], list[DeckSubstitution]]:
+        """Turn a revamp's LLM result into normalized cards, explanation, notes and swaps."""
+        notes = [str(n) for n in llm_result.get("notes") or [] if n] if isinstance(llm_result.get("notes"), list) else []
+        # The LLM doesn't write oracle text; fill it from Scryfall so normalization can
+        # still spot "any number of cards named" cards like Relentless Rats.
+        raw_list = _with_scryfall_text(list(llm_result.get("decklist") or []), prefetched_cards)
+        explanation = (llm_result.get("explanation") or "").strip() or "(no explanation provided)"
+        substitutions = _normalize_substitutions(llm_result.get("substitutions"))
         raw_list = _enforce_gamechanger_limit(raw_list, bracket, notes, gamechangers)
         decklist = _normalize_decklist(raw_list, commander_card, notes, secondary_commander_card)
-        return decklist, explanation, source, notes, substitutions
+        return decklist, explanation, notes, substitutions
 
     async def _hydrate_cards(
         self,
@@ -940,7 +927,7 @@ class DeckBuilder:
             deck_card.produced_mana = data.get("produced_mana") or deck_card.produced_mana
             deck_card.type_line = data.get("type_line") or deck_card.type_line
             deck_card.oracle_text = data.get("oracle_text") or deck_card.oracle_text
-            deck_card.price = data.get("prices", {}).get("usd") or deck_card.price
+            deck_card.price = price_text(data) or deck_card.price
             deck_card.colors = data.get("colors") or deck_card.colors
             deck_card.color_identity = data.get("color_identity") or deck_card.color_identity
             deck_card.image_uris = _to_image_uris(data.get("image_uris")) or deck_card.image_uris
@@ -969,7 +956,7 @@ def _to_card(card: dict[str, Any]) -> MagicCard:
         produced_mana=card.get("produced_mana") or [],
         type_line=card.get("type_line"),
         oracle_text=card.get("oracle_text"),
-        price=card.get("prices", {}).get("usd"),
+        price=price_text(card),
         colors=card.get("colors") or [],
         color_identity=card.get("color_identity") or [],
         image_uris=_to_image_uris(card.get("image_uris")),
@@ -1080,7 +1067,7 @@ def _normalize_decklist(
         (secondary_commander_card or {}).get("name", "").lower(),
     }
     
-    total_cards_for_deck = DECK_SIZE_WITH_PARTNER if secondary_commander_card else DECK_SIZE
+    total_cards_for_deck = _deck_size(secondary_commander_card)
     seen: dict[str, MagicCard] = {}
     
     for entry in raw_list:
@@ -1138,19 +1125,6 @@ def _normalize_decklist(
         _pad_with_basics(seen, commander_card, total_cards_for_deck - total)
 
     return list(seen.values())
-
-
-def _is_land(card: MagicCard) -> bool:
-    """Best-effort land check before/after hydration (type line, then name/category).
-
-    Only the front face counts: a "Sorcery // Land" modal card is a spell for land-count
-    purposes, so it can't quietly stand in for one of the deck's 35+ real lands.
-    """
-    if card.name in _BASIC_NAMES:
-        return True
-    if card.type_line:
-        return "Land" in card.type_line.split("//")[0]
-    return "land" in (card.category or "").lower()
 
 
 # Land-count bounds for every LLM-built or LLM-revamped deck (front-face lands only).
@@ -1449,9 +1423,7 @@ def _balance_basic_lands(
     Mountain/Forest split moves. Wastes and nonbasic cards are never touched. Returns
     any newly-added basic entries so the caller can hydrate them.
     """
-    identity: set[str] = set()
-    for commander in command_zone:
-        identity.update(commander.get("color_identity") or [])
+    identity = commander_identity(command_zone)
     color_by_basic = {name: color for color, name in _BASIC_BY_COLOR.items()}
     basics = {card.name: card for card in deck if card.name in color_by_basic}
     total_basics = sum(card.count for card in basics.values())
@@ -1560,44 +1532,6 @@ def _enforce_gamechanger_limit(
             f"limit of {limit}."
         )
     return kept
-
-
-def _heuristic_decklist(
-    commander_card: dict[str, Any],
-    recommendations: dict[str, list[dict[str, Any]]],
-    bracket: int,
-    gamechangers: Optional[set[str]] = None,
-    secondary_commander_card: Optional[dict[str, Any]] = None,
-) -> list[dict[str, Any]]:
-    """Create a simple candidate list from EDHREC recommendations plus bracket rules."""
-    picks: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    command_zone_names = {
-        (commander_card.get("name") or "").lower(),
-        (secondary_commander_card or {}).get("name", "").lower(),
-    }
-    limit = gamechanger_limit(bracket)
-    gc_count = 0
-    source_names = gamechangers or {name.lower() for name in GAMECHANGERS}
-    gamechanger_names = {name.strip().lower() for name in source_names if name}
-    # Walk categories and grab their top recommendations until we approach 65 nonland picks.
-    target_nonland = 65
-    for header, cards in recommendations.items():
-        for card in cards:
-            name = card.get("name")
-            if not name or name.lower() in command_zone_names or name.lower() in seen:
-                continue
-            if name.lower() in gamechanger_names and limit is not None and gc_count >= limit:
-                continue
-            picks.append({"name": name, "count": 1, "category": header})
-            seen.add(name.lower())
-            if name.lower() in gamechanger_names:
-                gc_count += 1
-            if len(picks) >= target_nonland:
-                break
-        if len(picks) >= target_nonland:
-            break
-    return picks
 
 
 def _card_counts(cards: Iterable[Any]) -> Counter:
@@ -2338,7 +2272,7 @@ def _revert_costly_swaps(
                     continue
                 if price_of(deck_card) is None:
                     data = card_data.get(added.name.strip().lower())
-                    deck_card.price = (data or {}).get("prices", {}).get("usd") if data else None
+                    deck_card.price = price_text(data) if data else None
                 price = price_of(deck_card) or 0.0
                 over = deck_total(decklist) - budget
                 if over <= 0 or price <= 0:

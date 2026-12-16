@@ -103,8 +103,8 @@ React + TS (Vite, 5173)              FastAPI (uvicorn, 8000)
   (`App.tsx` → `handleExistingDeckAction`), which parses a pasted plain-text decklist into `MagicCard[]` and
   calls `revamp` with `previous_version: 0`.
 
-Both flows funnel through `DeckBuilder._materialize`, which normalizes whichever raw list won (LLM or
-heuristic) via `_normalize_decklist` — enforcing singleton rules, exactly 99 cards (98 when a secondary
+Builds are assembled from the card pool (see "Deck building pipeline"); revisions go through
+`DeckBuilder._materialize`, which normalizes the LLM's list via `_normalize_decklist` — enforcing singleton rules, exactly 99 cards (98 when a secondary
 commander/partner occupies a second command-zone slot: `DECK_SIZE_WITH_PARTNER`), and mana-weighted basic-land
 padding (`_pad_with_basics` tallies colored pips across the deck's `mana_cost` strings, then fills basics
 proportionally instead of an even WUBRG split).
@@ -125,7 +125,9 @@ as if it were one commander.
 fallback, but the frontend now calls `GET /api/banned` and `GET /api/gamechangers` on load
 (`fetchBannedListAndGamechangers` in `api.ts`, called from `App.tsx`), which hit `ScryfallClient.getBannedList`
 / `getGamechangers` — live Scryfall searches (`banned:commander`, `is:gamechanger`) cached in-memory on the
-client instance for the process lifetime. Those lists are round-tripped back to the backend on every
+client instance for the process lifetime. `App.tsx` holds them and adds them to every
+build/revamp request; the server's `_rules_lists` falls back to the bundled `GAMECHANGERS` when the
+request has none. They are round-tripped back to the backend on every
 build/revamp request (`gamechangers`, `banned_list` fields on `BuildDeckRequest`/`RevampDeckRequest`) and used
 by `_enforce_gamechanger_limit` and the LLM prompt (`_gamechanger_block` in `services/llm.py`) in preference to
 the static constants. The bracket → game-changer-limit table itself (0/0/3/unrestricted/unrestricted) still
