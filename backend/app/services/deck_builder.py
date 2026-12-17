@@ -17,7 +17,14 @@ import logging
 from typing import Any, Iterable, Optional
 
 from ..config import get_settings
-from ..constants import GAMECHANGERS, gamechanger_limit
+from ..constants import (
+    FAST_MANA_GAMECHANGERS,
+    GAMECHANGERS,
+    bracket_rules,
+    gamechanger_limit,
+    is_mass_land_denial,
+    takes_extra_turn,
+)
 from ..models.schemas import (
     DeckPlan,
     BRACKET_DESCRIPTIONS,
@@ -238,6 +245,7 @@ class DeckBuilder:
             limit,
             max_card_price=card_price_cap(budget),
             avoid_queries=avoid_queries,
+            bracket=request.bracket,
         )
 
         # Step 3 (LLM): pick from the pool by number.
@@ -280,7 +288,7 @@ class DeckBuilder:
             source = "heuristic"
 
         # Step 4 (code): exact-size deck, roles filled, land count and colors balanced.
-        decklist = assemble_deck(pool, picks, targets, deck_size, identity, limit, notes)
+        decklist = assemble_deck(pool, picks, targets, deck_size, identity, limit, notes, bracket=request.bracket)
         decklist = await self._hydrate_cards(decklist, {card.key: card.data for card in pool.cards})
         decklist = await self._enforce_land_count(
             decklist, command_cards, recommendations, banned_list | gamechangers, notes
@@ -468,6 +476,7 @@ class DeckBuilder:
                     limit,
                     max_card_price=card_price_cap(budget),
                     avoid_queries=avoid_queries,
+                    bracket=request.bracket,
                 )
             return theme_pool
 
@@ -1506,30 +1515,58 @@ def _distribute_round_robin(deck, basics, needed):
 def _enforce_gamechanger_limit(
     raw_list: list[Any], bracket: int, notes: list[str], gamechangers: Optional[set[str]] = None
 ) -> list[Any]:
-    """Drop excess game-changers from a candidate list to satisfy bracket rules."""
-    limit = gamechanger_limit(bracket)
-    if limit is None:
-        return raw_list
+    """Drop cards over the bracket's limits from a candidate list (earliest entries are kept).
+
+    Covers the Game Changer cap, the fast-mana Game Changer cap, extra-turn cards (at most
+    one below bracket 4) and mass land denial (bracket 5 only). The last two are read from
+    rules text, so entries need ``oracle_text`` (``_with_scryfall_text`` adds it).
+    """
+    rules = bracket_rules(bracket)
     source_names = gamechangers or {name.lower() for name in GAMECHANGERS}
     gamechanger_names = {name.strip().lower() for name in source_names if name}
     kept: list[Any] = []
-    gc_count = 0
-    removed = 0
+    counts: Counter = Counter()
+    dropped: dict[str, list[str]] = {}
+
+    def over(kind: str, limit: Optional[int]) -> bool:
+        return limit is not None and counts[kind] >= limit
+
     for entry in raw_list:
         if not isinstance(entry, dict):
             kept.append(entry)
             continue
         name = (entry.get("name") or "").strip()
-        if name.lower() in gamechanger_names:
-            if gc_count >= limit:
-                removed += 1
-                continue
-            gc_count += 1
+        key = name.lower()
+        text = entry.get("oracle_text") or " // ".join(
+            (face or {}).get("oracle_text") or "" for face in entry.get("card_faces") or []
+        )
+        kinds = {
+            "gc": key in gamechanger_names,
+            "fast": key in FAST_MANA_GAMECHANGERS,
+            "turns": takes_extra_turn(text),
+        }
+        reason = None
+        if not rules.mass_land_denial and is_mass_land_denial(text):
+            reason = "mass land denial"
+        elif kinds["gc"] and over("gc", rules.max_gamechangers):
+            reason = f"over the limit of {rules.max_gamechangers} Game Changers"
+        elif kinds["fast"] and over("fast", rules.max_fast_mana):
+            reason = (
+                "fast-mana Game Changers"
+                if rules.max_fast_mana == 0
+                else f"over the limit of {rules.max_fast_mana} fast-mana Game Changers"
+            )
+        elif kinds["turns"] and over("turns", rules.max_extra_turn_cards):
+            reason = "more than one extra-turn card"
+        if reason:
+            dropped.setdefault(reason, []).append(name)
+            continue
+        counts.update(kind for kind, applies in kinds.items() if applies)
         kept.append(entry)
-    if removed > 0:
+    for reason, names in dropped.items():
         notes.append(
-            f"Removed {removed} game-changer card(s) to respect the bracket {bracket} "
-            f"limit of {limit}."
+            f"Removed card(s) the {rules.name} bracket (bracket {bracket}) doesn't allow - "
+            f"{reason}: {', '.join(names)}."
         )
     return kept
 

@@ -1,20 +1,12 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
+from ..constants import BRACKET_RULES, describe_bracket
+
 BracketLevel = Literal[1, 2, 3, 4, 5]
 
-BRACKET_DESCRIPTIONS: dict[int, str] = {
-    1: "Exhibition: ultra-casual, no infinite combos, no mass land destruction, "
-       "no game-changers, low tutor count, slower mana.",
-    2: "Core: precon-level power. No game-changers, no two-card infinite combos, "
-       "limited tutors, no chained extra turns.",
-    3: "Upgraded: above-precon. Up to three cards from the official game-changers "
-       "list allowed, late-game two-card combos acceptable, moderate tutors.",
-    4: "Optimized: high power. Any number of game-changers, fast mana, efficient "
-       "tutors, and combos are fair game; not fully tuned cEDH.",
-    5: "cEDH: tournament-tuned. Maximum efficiency, fast mana, strong combos, "
-       "and metagame considerations expected.",
-}
+# Shown in the UI and given to the LLM; generated from the bracket rules in constants.py.
+BRACKET_DESCRIPTIONS: dict[int, str] = {bracket: describe_bracket(bracket) for bracket in BRACKET_RULES}
 
 
 class ScryfallImageUris(BaseModel):

@@ -151,6 +151,46 @@ async def test_bracket_without_game_changers_excludes_them_from_the_pool():
 
 
 @pytest.mark.asyncio
+async def test_bracket_3_pool_drops_fast_mana_and_mass_land_denial():
+    scryfall = _PoolScryfall(
+        {
+            "otag:ramp": [_card("Mox Opal", "Artifact"), _card("Mind Stone", "Artifact")],
+            "otag:removal": [
+                _card("Armageddon", oracle="Destroy all lands."),
+                _card("Time Warp", oracle="Target player takes an extra turn after this one."),
+            ],
+        }
+    )
+    pool = await build_card_pool(scryfall, [ATRAXA], {}, [], set(), {"mox opal"}, 3, bracket=3)
+    assert {c.name for c in pool.cards} == {"Mind Stone", "Time Warp"}
+    assert pool.rejected == {"fast mana": 1, "mass land denial": 1}
+    assert "extra turn" in pool.get("Time Warp").tags
+    # Bracket 5 keeps everything, tagging the fast mana.
+    pool = await build_card_pool(scryfall, [ATRAXA], {}, [], set(), {"mox opal"}, None, bracket=5)
+    assert {"Mox Opal", "Armageddon"} <= {c.name for c in pool.cards}
+    assert {"game changer", "fast mana"} <= pool.get("Mox Opal").tags
+
+
+def test_assembly_caps_fast_mana_and_extra_turns_by_bracket():
+    pool = CardPool()
+    for name in ["Mox Opal", "Mox Amber", "Chrome Mox", "Mana Vault"]:
+        pool.add(_card(name, "Artifact"), "ramp", None).tags.add("game changer")
+    for name in ["Time Warp", "Temporal Manipulation"]:
+        pool.add(_card(name, oracle="Take an extra turn after this one."), "theme", None)
+    picks = ["Mox Opal", "Mox Amber", "Chrome Mox", "Mana Vault", "Time Warp", "Temporal Manipulation"]
+
+    notes: list[str] = []
+    deck = {c.name for c in assemble_deck(pool, picks, TARGETS, 99, {"U"}, 6, notes, bracket=4)}
+    assert {"Mox Opal", "Mox Amber", "Chrome Mox"} <= deck and "Mana Vault" not in deck  # 3 fast mana max
+    assert {"Time Warp", "Temporal Manipulation"} <= deck  # extra turns are fine in bracket 4
+    assert any("High-Power" in n and "Mana Vault (fast mana)" in n for n in notes)
+
+    deck = {c.name for c in assemble_deck(pool, picks, TARGETS, 99, {"U"}, 3, [], bracket=3)}
+    assert not {"Mox Opal", "Mox Amber", "Chrome Mox", "Mana Vault"} & deck
+    assert len({"Time Warp", "Temporal Manipulation"} & deck) == 1  # one extra-turn card
+
+
+@pytest.mark.asyncio
 async def test_failed_search_does_not_break_the_pool():
     from app.services.scryfall import ScryfallError
 

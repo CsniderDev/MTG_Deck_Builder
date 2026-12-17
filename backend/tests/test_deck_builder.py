@@ -443,7 +443,7 @@ def test_enforce_gamechanger_limit_drops_excess_for_bracket_3():
         "Rhystic Study", "Smothering Tithe", "Mana Drain", "The One Ring"
     }]
     assert gc_kept == ["Rhystic Study", "Smothering Tithe", "Mana Drain"]
-    assert any("game-changer" in n.lower() for n in notes)
+    assert any("game changer" in n.lower() for n in notes)
 
 
 def test_enforce_gamechanger_limit_drops_all_for_bracket_2():
@@ -451,15 +451,69 @@ def test_enforce_gamechanger_limit_drops_all_for_bracket_2():
     notes: list[str] = []
     kept = _enforce_gamechanger_limit(raw, bracket=2, notes=notes)
     assert [c["name"] for c in kept] == ["Sol Ring"]
-    assert any("game-changer" in n.lower() for n in notes)
+    assert any("game changer" in n.lower() for n in notes)
 
 
-def test_enforce_gamechanger_limit_unrestricted_for_bracket_4():
-    raw = [{"name": "Rhystic Study"}, {"name": "Mana Drain"}, {"name": "The One Ring"}]
+# --- December 2026 bracket rules ---------------------------------------------------------
+
+_SEVEN_GCS = ["Rhystic Study", "Mana Drain", "The One Ring", "Necropotence", "Demonic Tutor", "Cyclonic Rift", "Force of Will"]
+
+
+def test_bracket_4_allows_six_game_changers():
     notes: list[str] = []
-    kept = _enforce_gamechanger_limit(raw, bracket=4, notes=notes)
-    assert len(kept) == 3
-    assert notes == []
+    kept = _enforce_gamechanger_limit([{"name": n} for n in _SEVEN_GCS], bracket=4, notes=notes)
+    assert [c["name"] for c in kept] == _SEVEN_GCS[:6]
+    assert any("limit of 6 Game Changers" in n for n in notes)
+
+
+def test_bracket_5_has_no_limits():
+    raw = [{"name": n} for n in _SEVEN_GCS + ["Mox Opal", "Mox Amber", "Chrome Mox", "Mana Vault"]]
+    raw.append({"name": "Armageddon", "oracle_text": "Destroy all lands."})
+    notes: list[str] = []
+    assert len(_enforce_gamechanger_limit(raw, bracket=5, notes=notes)) == len(raw) and notes == []
+
+
+def test_fast_mana_game_changers_are_capped_by_bracket():
+    raw = [{"name": n} for n in ["Mox Opal", "Mox Amber", "Chrome Mox", "Mana Vault", "Rhystic Study"]]
+    notes: list[str] = []
+    # Bracket 3 (Clash): no fast-mana Game Changers at all.
+    assert [c["name"] for c in _enforce_gamechanger_limit(raw, bracket=3, notes=notes)] == ["Rhystic Study"]
+    # Bracket 4 (High-Power): at most three.
+    kept = _enforce_gamechanger_limit(raw, bracket=4, notes=[])
+    assert [c["name"] for c in kept] == ["Mox Opal", "Mox Amber", "Chrome Mox", "Rhystic Study"]
+
+
+def test_mass_land_denial_and_extra_turns_follow_the_bracket():
+    raw = [
+        {"name": "Armageddon", "oracle_text": "Destroy all lands."},
+        {"name": "Time Warp", "oracle_text": "Target player takes an extra turn after this one."},
+        {"name": "Temporal Manipulation", "oracle_text": "Take an extra turn after this one."},
+        {"name": "Sol Ring", "oracle_text": "{T}: Add {C}{C}."},
+    ]
+    notes: list[str] = []
+    kept = [c["name"] for c in _enforce_gamechanger_limit(raw, bracket=3, notes=notes)]
+    assert kept == ["Time Warp", "Sol Ring"]  # no mass land denial; one extra-turn card
+    assert any("mass land denial" in n for n in notes) and any("extra-turn" in n for n in notes)
+    # Bracket 4 allows extra turns but still not mass land denial.
+    kept = [c["name"] for c in _enforce_gamechanger_limit(raw, bracket=4, notes=[])]
+    assert kept == ["Time Warp", "Temporal Manipulation", "Sol Ring"]
+
+
+def test_bracket_descriptions_use_the_new_names():
+    from app.models.schemas import BRACKET_DESCRIPTIONS
+
+    names = [BRACKET_DESCRIPTIONS[b].split(":")[0] for b in range(1, 6)]
+    assert names == ["Exhibition", "Battlecruiser", "Clash", "High-Power", "Unlimited"]
+    assert "No two-card combos" in BRACKET_DESCRIPTIONS[3] and "none of them fast mana" in BRACKET_DESCRIPTIONS[3]
+    assert "Up to 6 Game Changers, at most 3 of them fast mana" in BRACKET_DESCRIPTIONS[4]
+
+
+def test_bundled_game_changer_list_matches_the_december_2026_update():
+    from app.constants import GAMECHANGER_CATEGORIES, GAMECHANGERS
+
+    assert len(GAMECHANGERS) == 59 and sum(len(c) for c in GAMECHANGER_CATEGORIES.values()) == 59
+    assert {"Griselbrand", "Sylvan Primordial", "Entomb", "Mox Opal", "Displacer Kitten"} <= GAMECHANGERS
+    assert not {"Biorhythm", "Coalition Victory", "Consecrated Sphinx", "Panoptic Mirror"} & GAMECHANGERS
 
 
 @pytest.mark.asyncio

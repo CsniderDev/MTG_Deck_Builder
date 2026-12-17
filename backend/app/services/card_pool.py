@@ -28,6 +28,13 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Iterable, Optional
 
+from ..constants import (
+    FAST_MANA_GAMECHANGERS,
+    BracketRules,
+    bracket_rules,
+    is_mass_land_denial,
+    takes_extra_turn,
+)
 from ..models.schemas import MagicCard
 from .scryfall import ScryfallError
 
@@ -136,6 +143,15 @@ class PoolCard:
     @property
     def is_game_changer(self) -> bool:
         return "game changer" in self.tags
+
+    @property
+    def is_fast_mana(self) -> bool:
+        """A Game Changer from the "Permanent Fast Mana" category (its own bracket limit)."""
+        return self.key in FAST_MANA_GAMECHANGERS
+
+    @property
+    def takes_extra_turn(self) -> bool:
+        return takes_extra_turn(oracle_text(self.data))
 
     @property
     def label(self) -> str:
@@ -262,6 +278,14 @@ def usd_price(data: dict[str, Any]) -> Optional[float]:
     return None
 
 
+def oracle_text(data: dict[str, Any]) -> str:
+    """A card's rules text, joining both faces of a double-faced card."""
+    text = data.get("oracle_text") or ""
+    if not text and data.get("card_faces"):
+        text = " // ".join((face or {}).get("oracle_text") or "" for face in data["card_faces"])
+    return text
+
+
 def price_text(data: dict[str, Any]) -> Optional[str]:
     """A card's displayed USD price, using the same non-foil/foil/etched order as ``usd_price``.
 
@@ -341,8 +365,12 @@ async def build_card_pool(
     today: Optional[date] = None,
     max_card_price: Optional[float] = None,
     avoid_queries: Iterable[str] = (),
+    bracket: Optional[int] = None,
 ) -> CardPool:
     """Gather and validate candidates from EDHREC and Scryfall searches.
+
+    With ``bracket`` set, cards the bracket forbids outright are left out: fast-mana
+    Game Changers in brackets 1-3 and mass land denial below bracket 5.
 
     ``max_card_price`` drops cards a budget can't afford (unpriced cards stay).
     ``avoid_queries`` are searches for themes the user's concept rules out; matching
@@ -395,6 +423,7 @@ async def build_card_pool(
 
     pool = CardPool()
     gc_names = {g.lower() for g in gamechangers}
+    rules: Optional[BracketRules] = bracket_rules(bracket) if bracket else None
 
     def names_for(roles: set[str]) -> set[str]:
         return {
@@ -423,9 +452,20 @@ async def build_card_pool(
         if is_gc and gamechanger_limit == 0:
             pool.rejected["game changer"] += 1
             return None
+        if rules is not None:
+            if rules.max_fast_mana == 0 and (data.get("name") or "").lower() in FAST_MANA_GAMECHANGERS:
+                pool.rejected["fast mana"] += 1
+                return None
+            if not rules.mass_land_denial and is_mass_land_denial(oracle_text(data)):
+                pool.rejected["mass land denial"] += 1
+                return None
         card = pool.add(data, role, tag)
         if card is not None and is_gc:
             card.tags.add("game changer")
+            if card.is_fast_mana:
+                card.tags.add("fast mana")
+        if card is not None and card.takes_extra_turn:
+            card.tags.add("extra turn")
         if card is not None and card.is_land:
             card.roles.add("land")
         return card
@@ -602,24 +642,47 @@ def assemble_deck(
     identity: set[str],
     gamechanger_limit: Optional[int],
     notes: list[str],
+    bracket: Optional[int] = None,
 ) -> list[MagicCard]:
-    """Build an exact-size deck from LLM picks (pool numbers), filling gaps from the pool."""
+    """Build an exact-size deck from LLM picks (pool numbers), filling gaps from the pool.
+
+    With ``bracket`` set, its fast-mana Game Changer and extra-turn card limits apply too.
+    """
     land_target = targets["lands"]
     nonland_target = deck_size - land_target
     chosen: list[PoolCard] = []
     seen: set[str] = set()
     gc_count = 0
     skipped_gc = 0
+    rules = bracket_rules(bracket) if bracket else None
+    fast_mana_count = 0
+    extra_turn_count = 0
+    skipped_rules: list[str] = []
 
     def take(card: PoolCard, picked: bool = False) -> bool:
-        nonlocal gc_count, skipped_gc
+        nonlocal gc_count, skipped_gc, fast_mana_count, extra_turn_count
         if card.key in seen:
             return False
         if card.is_game_changer and gamechanger_limit is not None and gc_count >= gamechanger_limit:
             skipped_gc += picked  # only report the model's own over-picks
             return False
+        if rules is not None:
+            if card.is_fast_mana and rules.max_fast_mana is not None and fast_mana_count >= rules.max_fast_mana:
+                if picked:
+                    skipped_rules.append(f"{card.name} (fast mana)")
+                return False
+            if (
+                card.takes_extra_turn
+                and rules.max_extra_turn_cards is not None
+                and extra_turn_count >= rules.max_extra_turn_cards
+            ):
+                if picked:
+                    skipped_rules.append(f"{card.name} (extra turns)")
+                return False
         seen.add(card.key)
         gc_count += card.is_game_changer
+        fast_mana_count += card.is_fast_mana
+        extra_turn_count += card.takes_extra_turn
         chosen.append(card)
         return True
 
@@ -693,6 +756,10 @@ def assemble_deck(
     if skipped_gc:
         notes.append(
             f"Skipped {skipped_gc} game-changer pick(s) beyond the bracket limit of {gamechanger_limit}."
+        )
+    if skipped_rules and rules is not None:
+        notes.append(
+            f"Skipped pick(s) over the {rules.name} bracket's limits: {', '.join(skipped_rules)}."
         )
 
     deck = [_to_deck_card(card) for card in nonlands + lands]

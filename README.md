@@ -81,20 +81,26 @@ and tags the response with a note.
 
 ## Bracket rules and game-changers
 
-Brackets are defined in `backend/app/models/schemas.py` as
-`BRACKET_DESCRIPTIONS`. They are passed verbatim into the LLM prompt.
+Brackets follow the Commander Brackets Beta update of December 14, 2026. Each
+bracket's rules are a `BracketRules` entry in `backend/app/constants.py`
+(`BRACKET_RULES`); `BRACKET_DESCRIPTIONS` in `backend/app/models/schemas.py` is
+generated from them and passed into the LLM prompts.
 
-| Bracket | Name        | Game-changer limit | Notes                                       |
-| ------- | ----------- | ------------------ | ------------------------------------------- |
-| 1       | Exhibition  | 0                  | Ultra-casual, no infinites, no MLD.         |
-| 2       | Core        | 0                  | Precon-level power. No two-card infinites.  |
-| 3       | Upgraded    | 3                  | Above precon. Late-game combos acceptable.  |
-| 4       | Optimized   | unrestricted       | High power, not fully tuned cEDH.           |
-| 5       | cEDH        | unrestricted       | Tournament-tuned.                           |
+| Bracket | Name          | Game Changers            | Two-card combos | Mass land denial | Extra turns        |
+| ------- | ------------- | ------------------------ | --------------- | ---------------- | ------------------ |
+| 1       | Exhibition    | 0                        | No              | No               | At most one card   |
+| 2       | Battlecruiser | 0                        | No              | No               | At most one card   |
+| 3       | Clash         | Up to 3, no fast mana    | No              | No               | At most one card   |
+| 4       | High-Power    | Up to 6, at most 3 fast  | Yes             | No               | Allowed            |
+| 5       | Unlimited     | Unlimited                | Yes             | Yes              | Allowed            |
 
-The official game-changer list and per-bracket limits live in
-`backend/app/constants.py` (`GAMECHANGERS`, `GAMECHANGER_LIMITS`,
-`gamechanger_limit`). Limits are enforced in two places:
+"Fast mana" is the Game Changers list's Permanent Fast Mana category (Mox Opal,
+Mana Vault, Ancient Tomb...). The bundled 59-card list, by category, is
+`GAMECHANGER_CATEGORIES` in `backend/app/constants.py`; the app fetches the live
+list from Scryfall and only falls back to the bundled one. Game Changer counts,
+fast mana, mass land denial and extra-turn cards are enforced in code; two-card
+combos can't be detected reliably, so that rule is in the prompts only.
+Limits are enforced in two places:
 
 - **LLM prompt**: `_gamechanger_block` in `services/llm.py` tells Gemini the
   exact limit and lists every game-changer by name.

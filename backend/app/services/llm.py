@@ -18,6 +18,7 @@ from typing import Any, Iterable, Optional
 
 import httpx
 from ..config import get_settings
+from ..constants import GAMECHANGER_CATEGORIES, bracket_rules
 from .budget import budget_instructions, parse_budget
 from .llm_providers import LLMEmptyResponseError, LLMProvider, create_provider
 
@@ -98,10 +99,32 @@ Rules:
 """.strip()
 
 
+def _bracket_extra_rules(bracket: int, tagged: bool = False) -> str:
+    """The bracket's limits beyond the Game Changer count, as prompt sentences.
+
+    ``tagged`` refers to the pool's [fast mana] / [extra turn] tags (build selection).
+    """
+    rules = bracket_rules(bracket)
+    fast = "cards tagged [fast mana]" if tagged else f"fast-mana Game Changers ({', '.join(sorted(GAMECHANGER_CATEGORIES['Permanent Fast Mana']))})"
+    parts = []
+    if rules.max_fast_mana == 0 and rules.max_gamechangers != 0:
+        parts.append(f"No {fast} at this bracket.")
+    elif rules.max_fast_mana is not None and rules.max_fast_mana > 0:
+        parts.append(f"At most {rules.max_fast_mana} of them may be {fast}.")
+    if not rules.two_card_combos:
+        parts.append("No two-card combos (two cards that together win, lock or loop the game).")
+    if not rules.mass_land_denial:
+        parts.append("No mass land denial (Armageddon, Winter Orb...).")
+    if rules.max_extra_turn_cards is not None:
+        turn_cards = "cards tagged [extra turn]" if tagged else "extra-turn cards"
+        parts.append(f"At most {rules.max_extra_turn_cards} of the {turn_cards} - don't chain extra turns.")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 def _gamechanger_block(
-    limit: Optional[int], gamechangers: Optional[Iterable[str]]
+    limit: Optional[int], gamechangers: Optional[Iterable[str]], bracket: Optional[int] = None
 ) -> str:
-    """Render a prompt block describing the bracket's game-changer constraint."""
+    """Render a prompt block describing the bracket's game-changer and other deck limits."""
     if gamechangers is None:
         return ""
     names = sorted(set(gamechangers))
@@ -120,6 +143,8 @@ def _gamechanger_block(
             f"AT MOST {limit} game-changer(s) are allowed at this bracket. "
             f"Include no more than {limit} card(s) from the list below."
         )
+    if bracket is not None:
+        rule += _bracket_extra_rules(bracket)
     return (
         "Game-changer constraint:\n"
         f"{rule}\n"
@@ -440,7 +465,7 @@ class LLMService:
             "Game-changers (tagged [game changer]) are unrestricted."
             if gamechanger_limit is None
             else f"Pick at most {gamechanger_limit} card(s) tagged [game changer]."
-        )
+        ) + _bracket_extra_rules(bracket, tagged=True)
         prompt = (
             "You are an expert Magic: The Gathering Commander deck builder. Choose the cards "
             "for this deck from the numbered candidate pool below.\n\n"
@@ -580,7 +605,7 @@ class LLMService:
             "to...\", \"make it a ... deck instead\", \"change the theme/strategy\", \"add a ... "
             "subtheme\").\n"
         )
-        gc_block = _gamechanger_block(gamechanger_limit, gamechangers)
+        gc_block = _gamechanger_block(gamechanger_limit, gamechangers, bracket)
         compact_previous_decklist = _compact_decklist_for_prompt(
             previous_decklist, include_prices=budget is not None
         )

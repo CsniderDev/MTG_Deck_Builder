@@ -130,8 +130,20 @@ build/revamp request; the server's `_rules_lists` falls back to the bundled `GAM
 request has none. They are round-tripped back to the backend on every
 build/revamp request (`gamechangers`, `banned_list` fields on `BuildDeckRequest`/`RevampDeckRequest`) and used
 by `_enforce_gamechanger_limit` and the LLM prompt (`_gamechanger_block` in `services/llm.py`) in preference to
-the static constants. The bracket → game-changer-limit table itself (0/0/3/unrestricted/unrestricted) still
-lives in `constants.GAMECHANGER_LIMITS` and is unaffected by this.
+the static constants.
+
+### Bracket rules (December 14, 2026 update)
+
+`constants.BRACKET_RULES` holds each bracket's limits: Exhibition / Battlecruiser / Clash / High-Power /
+Unlimited, with Game Changer caps 0/0/3/6/none, Permanent Fast Mana Game Changer caps 0/0/0/3/none
+(`FAST_MANA_GAMECHANGERS`), no two-card combos in 1-3, mass land denial only in 5, and at most one
+extra-turn card in 1-3. `BRACKET_DESCRIPTIONS` and the prompt text (`_bracket_extra_rules` in
+`llm.py`) are generated from it. Code enforcement: `build_card_pool(bracket=...)` drops fast mana
+(where the cap is 0) and mass land denial; `assemble_deck(bracket=...)` caps fast mana and extra
+turns; `_enforce_gamechanger_limit` applies all of it to revisions. Mass land denial and extra turns
+are detected from rules text (`is_mass_land_denial`, `takes_extra_turn`); two-card combos are
+prompt-only. The bundled `GAMECHANGERS` list (59 cards, by category) is the fallback for the live
+Scryfall list - revisit `constants.py` after each official update.
 
 ### LLM output validation and retry
 
