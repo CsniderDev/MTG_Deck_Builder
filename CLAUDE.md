@@ -376,6 +376,8 @@ commander/bracket/prompt), and `previousLibraryForCurrentDeck` (a snapshot of th
 revamp, used only for substitution reverts). `types.ts` mirrors `backend/app/models/schemas.py` — keep them in
 sync when the API contract changes.
 
+**Saved across refreshes, cancelled on close.** `persist.ts` saves the working state in `localStorage` (both forms including unsubmitted text, the current deck, `previousLibraryForCurrentDeck`, the draft change request; never a Turnstile token) and `App.tsx` restores it on load. Build/revision requests carry an `AbortSignal` that a `pagehide` listener aborts, and the server's `_run_while_connected` (`main.py`) polls `request.is_disconnected()` and cancels the build - LLM calls included - when the client goes away. That only works with pure-ASGI middleware: keep `SecurityHeadersMiddleware` and `SlowAPIASGIMiddleware`, never `@app.middleware("http")`/`BaseHTTPMiddleware`, which hide the disconnect from the route.
+
 ## Notes for future changes
 
 - Server-side singleton/deck-size enforcement is the last line of defense regardless of what the LLM/heuristic

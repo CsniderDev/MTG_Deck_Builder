@@ -1,0 +1,90 @@
+import type { DeckFormMode, DeckFormValues, DeckResponse, ExistingDeckFormValues, MagicCard } from './types';
+
+/**
+ * The app's working state, saved in this browser so a refresh or a closed tab doesn't
+ * lose it: both forms (including text not submitted yet), the current deck revision,
+ * the library before the last revision (for "Revert this swap") and the draft change
+ * request. In-flight requests are not saved - they are cancelled when the page unloads.
+ */
+export type SavedSession =
+  | { mode: 'build'; values: DeckFormValues }
+  | { mode: 'existing'; values: ExistingDeckFormValues };
+
+export interface SavedState {
+  workflow: DeckFormMode;
+  buildForm: Partial<ExistingDeckFormValues> | null;
+  existingForm: Partial<ExistingDeckFormValues> | null;
+  session: SavedSession | null;
+  deck: DeckResponse | null;
+  previousLibrary: MagicCard[] | null;
+  changeRequest: string;
+}
+
+export const STORAGE_KEY = 'mtg_deck_forge_state_v1';
+
+export const EMPTY_STATE: SavedState = {
+  workflow: 'build',
+  buildForm: null,
+  existingForm: null,
+  session: null,
+  deck: null,
+  previousLibrary: null,
+  changeRequest: '',
+};
+
+function withoutToken<T extends { turnstile_token?: string } | null>(values: T): T {
+  /** Human-verification tokens are single-use; never store or restore one. */
+  if (!values) return values;
+  const { turnstile_token: _unused, ...rest } = values;
+  return rest as T;
+}
+
+export function loadSavedState(): SavedState {
+  /** The saved state, or an empty one if none was saved or it can't be read. */
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return EMPTY_STATE;
+    const parsed = JSON.parse(raw) as Partial<SavedState>;
+    if (!parsed || typeof parsed !== 'object') return EMPTY_STATE;
+    const deck = parsed.deck && Array.isArray(parsed.deck.decklist) ? parsed.deck : null;
+    return {
+      workflow: parsed.workflow === 'existing' ? 'existing' : 'build',
+      buildForm: parsed.buildForm ?? null,
+      existingForm: parsed.existingForm ?? null,
+      session: deck ? parsed.session ?? null : null,
+      deck,
+      previousLibrary: deck && Array.isArray(parsed.previousLibrary) ? parsed.previousLibrary : null,
+      changeRequest: typeof parsed.changeRequest === 'string' ? parsed.changeRequest : '',
+    };
+  } catch {
+    return EMPTY_STATE;
+  }
+}
+
+export function saveState(state: SavedState): void {
+  /** Save the state (best effort: storage may be full or blocked in private mode). */
+  try {
+    const session = state.session
+      ? ({ ...state.session, values: withoutToken(state.session.values) } as SavedSession)
+      : null;
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        ...state,
+        buildForm: withoutToken(state.buildForm),
+        existingForm: withoutToken(state.existingForm),
+        session,
+      }),
+    );
+  } catch {
+    // Not saved - the app still works, it just won't survive a refresh.
+  }
+}
+
+export function clearSavedState(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}

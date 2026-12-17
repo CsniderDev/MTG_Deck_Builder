@@ -69,6 +69,10 @@ export interface DeckResultProps {
   onRevamp: (changeRequest: string, turnstileToken?: string) => Promise<boolean>;
   onRevertSubstitution: (substitution: DeckSubstitution) => void;
   revamping?: boolean;
+  /** A change request typed before a refresh, restored into the box. */
+  initialChangeRequest?: string;
+  /** Called as the change request is typed, so App can save it across a refresh. */
+  onChangeRequestDraft?: (text: string) => void;
 }
 
 export default function DeckResult({
@@ -76,9 +80,16 @@ export default function DeckResult({
   onRevamp,
   onRevertSubstitution,
   revamping,
+  initialChangeRequest = '',
+  onChangeRequestDraft,
 }: DeckResultProps): React.ReactElement {
   /** Render the current deck, explanation, and revamp controls. */
-  const [changeRequest, setChangeRequest] = useState<string>('');
+  const [changeRequest, setChangeRequestState] = useState<string>(initialChangeRequest);
+
+  function setChangeRequest(text: string): void {
+    setChangeRequestState(text);
+    onChangeRequestDraft?.(text);
+  }
   const [copied, setCopied] = useState<boolean>(false);
   const [turnstileToken, setTurnstileToken] = useState<string>('');
 

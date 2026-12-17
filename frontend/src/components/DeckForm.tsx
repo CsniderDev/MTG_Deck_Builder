@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import CommanderAutocomplete from './CommanderAutocomplete';
 import TurnstileWidget from './TurnstileWidget';
 import { fetchCommanderCompanionOptions } from '../api';
@@ -23,9 +23,17 @@ export interface DeckFormProps {
   onSubmit: (values: DeckFormValues | ExistingDeckFormValues) => void;
   loading?: boolean;
   initial?: Partial<ExistingDeckFormValues> | null;
+  /** Called with the fields as they're typed, so App can save them across a refresh. */
+  onDraftChange?: (mode: DeckFormMode, values: Partial<ExistingDeckFormValues>) => void;
 }
 
-export default function DeckForm({ mode = 'build', onSubmit, loading, initial }: DeckFormProps): React.ReactElement {
+export default function DeckForm({
+  mode = 'build',
+  onSubmit,
+  loading,
+  initial,
+  onDraftChange,
+}: DeckFormProps): React.ReactElement {
   /** Render the shared deck form for both new builds and imported-deck revisions. */
   const isExistingMode = mode === 'existing';
   const [commander, setCommander] = useState<string>(initial?.commander ?? '');
@@ -44,6 +52,25 @@ export default function DeckForm({ mode = 'build', onSubmit, loading, initial }:
     setDecklistText(initial?.decklist_text ?? '');
     setSecondaryCommander(initial?.secondary_commander ?? '');
   }, [initial, mode]);
+
+  // Report the fields as they change. Skip the render where the workflow switched: its
+  // fields still hold the other workflow's values until the reset above applies.
+  const reportedMode = useRef<DeckFormMode>(mode);
+  useEffect(() => {
+    if (reportedMode.current !== mode) {
+      reportedMode.current = mode;
+      return;
+    }
+    onDraftChange?.(mode, {
+      commander,
+      secondary_commander: secondaryCommander || undefined,
+      bracket,
+      prompt,
+      ...(mode === 'existing' ? { decklist_text: decklistText } : {}),
+    });
+    // onDraftChange is a callback prop; reporting on its identity changes isn't needed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commander, secondaryCommander, bracket, prompt, decklistText, mode]);
 
   useEffect(() => {
     const trimmedCommander = commander.trim();

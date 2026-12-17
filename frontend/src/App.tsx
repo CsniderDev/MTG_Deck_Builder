@@ -3,6 +3,7 @@ import AccessCodeField from './components/AccessCodeField';
 import DeckForm from './components/DeckForm';
 import DeckResult from './components/DeckResult';
 import { buildDeck, fetchHealth, revampDeck, fetchBannedListAndGamechangers } from './api';
+import { loadSavedState, saveState, type SavedSession } from './persist';
 import type {
   DeckFormMode,
   DeckFormValues,
@@ -20,9 +21,7 @@ const TRAILING_FINISH_RE = /(?:\s*(?:\*[A-Za-z]{1,2}\*|[*\u2605\u2606]))+\s*$/;
 const TRAILING_SET_CODE_RE = /\s*(?:\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])\s*(?:[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)?\s*$/;
 const TRAILING_COLLECTOR_NUMBER_RE = /\s+[0-9]+[A-Za-z]?\s*$/;
 
-type DeckSession =
-  | { mode: 'build'; values: DeckFormValues }
-  | { mode: 'existing'; values: ExistingDeckFormValues };
+type DeckSession = SavedSession;
 
 function deckIdentitySignature(deck: DeckResponse): string {
   /** Build a stable signature for the actual deck contents, ignoring version/notes/explanation metadata. */
@@ -180,12 +179,26 @@ function parseDecklistText(decklistText: string, commanderNames: string[]): Magi
 
 export default function App(): React.ReactElement {
   /** Render the top-level deck-builder UI and coordinate build/revamp workflows. */
-  const [newDeck, setNewDeck] = useState<DeckResponse | null>(null);
-  const [previousLibraryForCurrentDeck, setPreviousLibraryForCurrentDeck] = useState<MagicCard[] | null>(null);
-  const [workflow, setWorkflow] = useState<DeckFormMode>('build');
-  const [buildFormState, setBuildFormState] = useState<DeckFormValues | null>(null);
-  const [existingFormState, setExistingFormState] = useState<ExistingDeckFormValues | null>(null);
-  const [session, setSession] = useState<DeckSession | null>(null);
+  // What this browser saved before a refresh or a closed tab (see persist.ts).
+  const [saved] = useState(loadSavedState);
+  const [newDeck, setNewDeck] = useState<DeckResponse | null>(saved.deck);
+  const [previousLibraryForCurrentDeck, setPreviousLibraryForCurrentDeck] = useState<MagicCard[] | null>(
+    saved.previousLibrary,
+  );
+  const [workflow, setWorkflow] = useState<DeckFormMode>(saved.workflow);
+  const [buildFormState, setBuildFormState] = useState<Partial<ExistingDeckFormValues> | null>(saved.buildForm);
+  const [existingFormState, setExistingFormState] = useState<Partial<ExistingDeckFormValues> | null>(
+    saved.existingForm,
+  );
+  const [session, setSession] = useState<DeckSession | null>(saved.session);
+  // Typed-but-unsubmitted form fields and change request, saved without re-rendering.
+  const drafts = useRef<{ build: Partial<ExistingDeckFormValues> | null; existing: Partial<ExistingDeckFormValues> | null }>({
+    build: saved.buildForm,
+    existing: saved.existingForm,
+  });
+  const changeRequestDraft = useRef<string>(saved.changeRequest);
+  // The build/revision request in flight; aborted when the page is closed or reloaded.
+  const inFlight = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [revamping, setRevamping] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
@@ -209,6 +222,61 @@ export default function App(): React.ReactElement {
     gamechangers: [],
   });
 
+  // Save the working state on every change, so a refresh or a closed tab restores it.
+  const latest = useRef({ workflow, session, newDeck, previousLibraryForCurrentDeck });
+  latest.current = { workflow, session, newDeck, previousLibraryForCurrentDeck };
+
+  function persist(): void {
+    const current = latest.current;
+    saveState({
+      workflow: current.workflow,
+      buildForm: drafts.current.build,
+      existingForm: drafts.current.existing,
+      session: current.session,
+      deck: current.newDeck,
+      previousLibrary: current.previousLibraryForCurrentDeck,
+      changeRequest: changeRequestDraft.current,
+    });
+  }
+
+  useEffect(persist, [workflow, session, newDeck, previousLibraryForCurrentDeck]);
+
+  // Closing or reloading the tab cancels the request in flight; the server sees the
+  // disconnect and stops the build, LLM calls included.
+  useEffect(() => {
+    const cancel = (): void => inFlight.current?.abort();
+    window.addEventListener('pagehide', cancel);
+    return () => window.removeEventListener('pagehide', cancel);
+  }, []);
+
+  function startRequest(): AbortController {
+    const controller = new AbortController();
+    inFlight.current = controller;
+    return controller;
+  }
+
+  function finishRequest(controller: AbortController): void {
+    if (inFlight.current === controller) inFlight.current = null;
+  }
+
+  function handleDraftChange(mode: DeckFormMode, values: Partial<ExistingDeckFormValues>): void {
+    drafts.current[mode] = values;
+    persist();
+  }
+
+  function handleChangeRequestDraft(text: string): void {
+    changeRequestDraft.current = text;
+    persist();
+  }
+
+  function switchWorkflow(mode: DeckFormMode): void {
+    /** Show the other form with whatever was last typed into it. */
+    if (mode === workflow) return;
+    if (mode === 'build') setBuildFormState(drafts.current.build);
+    else setExistingFormState(drafts.current.existing);
+    setWorkflow(mode);
+  }
+
   useEffect(() => {
     fetchBannedListAndGamechangers()
       .then(setRulesLists)
@@ -223,14 +291,17 @@ export default function App(): React.ReactElement {
     setLoading(true);
     setError('');
     setBuildFormState(values);
+    const controller = startRequest();
     try {
-      const result = await buildDeck({ ...values, ...rulesLists });
+      const result = await buildDeck({ ...values, ...rulesLists }, { signal: controller.signal });
       setNewDeck(result);
       setPreviousLibraryForCurrentDeck(null);
       setSession({ mode: 'build', values });
     } catch (err) {
+      if (controller.signal.aborted) return; // the page is closing
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      finishRequest(controller);
       setLoading(false);
     }
   }
@@ -240,6 +311,7 @@ export default function App(): React.ReactElement {
     setLoading(true);
     setError('');
     setExistingFormState(values);
+    const controller = startRequest();
     try {
       const commanderNames = [values.commander, values.secondary_commander || ''];
       const previousDecklist = parseDecklistText(values.decklist_text, commanderNames);
@@ -253,14 +325,16 @@ export default function App(): React.ReactElement {
         previous_version: 0,
         previous_decklist: previousDecklist,
         change_request: values.prompt,
-      });
+      }, { signal: controller.signal });
       scrollToReplacements.current = true;
       setNewDeck(result);
       setPreviousLibraryForCurrentDeck(previousDecklist.map((card) => cloneMagicCard(card)));
       setSession({ mode: 'existing', values });
     } catch (err) {
+      if (controller.signal.aborted) return; // the page is closing
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      finishRequest(controller);
       setLoading(false);
     }
   }
@@ -279,6 +353,7 @@ export default function App(): React.ReactElement {
     if (!newDeck || !session) return false;
     setRevamping(true);
     setError('');
+    const controller = startRequest();
     try {
       const previousDeckSignature = deckIdentitySignature(newDeck);
       const previousLibrary = newDeck.decklist.map((card) => cloneMagicCard(card));
@@ -294,15 +369,17 @@ export default function App(): React.ReactElement {
         change_request: changeRequest,
         plan: newDeck.plan ?? undefined,
       };
-      const result = await revampDeck(basePayload);
+      const result = await revampDeck(basePayload, { signal: controller.signal });
       scrollToReplacements.current = true;
       setNewDeck(result);
       setPreviousLibraryForCurrentDeck(previousLibrary);
       return deckIdentitySignature(result) !== previousDeckSignature;
     } catch (err) {
+      if (controller.signal.aborted) return false; // the page is closing
       setError(err instanceof Error ? err.message : String(err));
       return false;
     } finally {
+      finishRequest(controller);
       setRevamping(false);
     }
   }
@@ -339,7 +416,7 @@ export default function App(): React.ReactElement {
             role="tab"
             aria-selected={workflow === 'build'}
             className={workflow === 'build' ? 'workflow-switch__button workflow-switch__button--active' : 'workflow-switch__button'}
-            onClick={() => setWorkflow('build')}
+            onClick={() => switchWorkflow('build')}
           >
             Build from commander
           </button>
@@ -348,7 +425,7 @@ export default function App(): React.ReactElement {
             role="tab"
             aria-selected={workflow === 'existing'}
             className={workflow === 'existing' ? 'workflow-switch__button workflow-switch__button--active' : 'workflow-switch__button'}
-            onClick={() => setWorkflow('existing')}
+            onClick={() => switchWorkflow('existing')}
           >
             Start from existing decklist
           </button>
@@ -358,6 +435,7 @@ export default function App(): React.ReactElement {
           onSubmit={handleFormSubmit}
           loading={loading}
           initial={workflow === 'build' ? buildFormState : existingFormState}
+          onDraftChange={handleDraftChange}
         />
         {error && <div className="error">{error}</div>}
         {newDeck && (
@@ -366,6 +444,8 @@ export default function App(): React.ReactElement {
             onRevamp={handleRevamp}
             onRevertSubstitution={handleRevertSubstitution}
             revamping={revamping}
+            initialChangeRequest={changeRequestDraft.current}
+            onChangeRequestDraft={handleChangeRequestDraft}
           />
         )}
       </main>

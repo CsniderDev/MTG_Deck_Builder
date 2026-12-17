@@ -1,18 +1,20 @@
 """FastAPI entry point for the MTG Commander deck builder."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Awaitable, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
+from slowapi.middleware import SlowAPIASGIMiddleware
+from starlette.datastructures import MutableHeaders
 from slowapi.util import get_remote_address
 
 from .config import get_settings
@@ -95,7 +97,43 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONR
 
 
 app.add_exception_handler(RateLimitExceeded, _rate_limit_handler)
-app.add_middleware(SlowAPIMiddleware)
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+}
+
+
+class SecurityHeadersMiddleware:
+    """Attach baseline hardening headers to every response.
+
+    Plain ASGI rather than ``@app.middleware("http")``: Starlette's BaseHTTPMiddleware
+    hides the client's disconnect from the route, so a closed tab couldn't cancel its
+    build (see ``_run_while_connected``). Rate limiting uses slowapi's ASGI middleware
+    for the same reason.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in _SECURITY_HEADERS.items():
+                    headers[name] = value
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(SlowAPIASGIMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.frontend_origins,
@@ -103,18 +141,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
-
-
-@app.middleware("http")
-async def _security_headers(request: Request, call_next):
-    """Attach baseline hardening headers to every response."""
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "same-origin"
-    response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
-    response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
-    return response
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 def _require_access_code(request: Request) -> None:
@@ -164,6 +191,42 @@ async def health() -> dict[str, object]:
     }
 
 
+# How often a running build/revision checks whether its browser is still connected.
+DISCONNECT_POLL_SECONDS = 0.5
+# Not sent to anyone (the client is gone); nginx's code for "client closed request".
+CLIENT_CLOSED_REQUEST = 499
+
+
+class ClientDisconnected(Exception):
+    """The browser closed or reloaded the tab while its build/revision was running."""
+
+
+async def _run_while_connected(request: Request, work: Awaitable[Any]) -> Any:
+    """Run ``work`` but cancel it as soon as the client disconnects.
+
+    Closing or refreshing the tab drops the HTTP connection; without this the server
+    would finish the whole build (LLM calls included) for nobody. Cancelling the task
+    also cancels the in-flight LLM/Scryfall/EDHREC request, since they're all async.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=DISCONNECT_POLL_SECONDS)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                logger.info("Client disconnected from %s; cancelled its work.", request.url.path)
+                raise ClientDisconnected()
+    finally:
+        if not task.done():  # this handler itself was cancelled
+            task.cancel()
+
+
 @app.post("/api/decks/build", response_model=DeckResponse)
 @limiter.limit(_BUILD_MINUTE_LIMIT)
 @limiter.limit(_BUILD_DAILY_LIMIT)
@@ -173,7 +236,9 @@ async def build_deck(request: Request, payload: BuildDeckRequest) -> DeckRespons
     if not await _verify_turnstile_token(payload.turnstile_token, _client_ip_key(request)):
         raise HTTPException(status_code=400, detail="Human verification failed. Please retry.")
     try:
-        return await app.state.builder.build(payload)
+        return await _run_while_connected(request, app.state.builder.build(payload))
+    except ClientDisconnected:
+        return Response(status_code=CLIENT_CLOSED_REQUEST)
     except DeckBuilderError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -187,7 +252,9 @@ async def revamp_deck(request: Request, payload: RevampDeckRequest) -> DeckRespo
     if not await _verify_turnstile_token(payload.turnstile_token, _client_ip_key(request)):
         raise HTTPException(status_code=400, detail="Human verification failed. Please retry.")
     try:
-        return await app.state.builder.revamp(payload)
+        return await _run_while_connected(request, app.state.builder.revamp(payload))
+    except ClientDisconnected:
+        return Response(status_code=CLIENT_CLOSED_REQUEST)
     except DeckBuilderError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

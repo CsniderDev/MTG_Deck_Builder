@@ -282,3 +282,44 @@ def test_access_code_not_required_by_default(client):
     assert client.get("/api/health").json()["access_code_required"] is False
     response = client.post("/api/decks/build", json={"commander": "Atraxa", "bracket": 3, "prompt": ""})
     assert response.status_code == 200
+
+
+async def test_work_is_cancelled_when_the_client_disconnects():
+    import asyncio
+
+    from app.main import ClientDisconnected, _run_while_connected
+
+    cancelled = asyncio.Event()
+
+    async def slow_build():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    class _GoneRequest:
+        url = type("U", (), {"path": "/api/decks/build"})()
+
+        async def is_disconnected(self):
+            return True
+
+    with pytest.raises(ClientDisconnected):
+        await _run_while_connected(_GoneRequest(), slow_build())
+    assert cancelled.is_set()
+
+
+async def test_work_finishes_while_the_client_stays_connected():
+    import asyncio
+
+    from app.main import _run_while_connected
+
+    class _HereRequest:
+        async def is_disconnected(self):
+            return False
+
+    async def quick_build():
+        await asyncio.sleep(0.01)
+        return "deck"
+
+    assert await _run_while_connected(_HereRequest(), quick_build()) == "deck"

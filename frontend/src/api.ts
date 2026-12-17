@@ -53,7 +53,7 @@ function getJson<T>(path: string, what: string, signal?: AbortSignal): Promise<T
   return fetch(apiUrl(path), { signal }).then((response) => readJson<T>(response, what));
 }
 
-async function postJson<T>(path: string, body: unknown): Promise<T> {
+async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   /** Post JSON to the backend (with the saved access code) and parse the typed response. */
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const accessCode = getAccessCode();
@@ -62,18 +62,24 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    signal,
   });
   return readJson<T>(response, 'Request');
 }
 
-export function buildDeck(payload: BuildDeckPayload): Promise<DeckResponse> {
-  /** Request a brand-new deck build from the backend. */
-  return postJson<DeckResponse>('/api/decks/build', payload);
+export interface RequestOptions {
+  /** Aborting it cancels the request; the server then stops the build (and its LLM calls). */
+  signal?: AbortSignal;
 }
 
-export function revampDeck(payload: RevampDeckPayload): Promise<DeckResponse> {
+export function buildDeck(payload: BuildDeckPayload, { signal }: RequestOptions = {}): Promise<DeckResponse> {
+  /** Request a brand-new deck build from the backend. */
+  return postJson<DeckResponse>('/api/decks/build', payload, signal);
+}
+
+export function revampDeck(payload: RevampDeckPayload, { signal }: RequestOptions = {}): Promise<DeckResponse> {
   /** Request a revision of an existing decklist from the backend. */
-  return postJson<DeckResponse>('/api/decks/revamp', payload);
+  return postJson<DeckResponse>('/api/decks/revamp', payload, signal);
 }
 
 export function fetchHealth(): Promise<HealthStatus> {
