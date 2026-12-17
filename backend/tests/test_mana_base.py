@@ -2,8 +2,8 @@
 import pytest
 
 from app.models.schemas import BuildDeckRequest, MagicCard
-from app.services.deck_builder import (
-    DeckBuilder,
+from app.services.deck_builder import DeckBuilder
+from app.services.land_base import (
     _allocate_proportionally,
     _balance_basic_lands,
     _color_pips,
@@ -222,7 +222,7 @@ async def test_build_rebalances_llm_basics_to_pip_share():
 
 
 def test_trim_keeps_land_ratio_instead_of_cutting_only_basics():
-    from app.services.deck_builder import _normalize_decklist
+    from app.services.decklist import _normalize_decklist
 
     # 115 cards: 81 spells + 20 nonbasic lands + 14 basics (34 lands, ~30%).
     raw = [{"name": f"Spell {i}", "type_line": "Sorcery"} for i in range(81)]
@@ -247,7 +247,7 @@ def _source(name, type_line, produced=None, oracle="", count=1):
 
 
 def test_colored_sources_weights_lands_rocks_dorks_and_skips_non_sources():
-    from app.services.deck_builder import _colored_sources
+    from app.services.land_base import _colored_sources
 
     identity = {"U", "B", "G"}
     deck = [
@@ -263,7 +263,7 @@ def test_colored_sources_weights_lands_rocks_dorks_and_skips_non_sources():
 
 
 def test_colored_sources_reads_fetch_land_targets():
-    from app.services.deck_builder import _colored_sources
+    from app.services.land_base import _colored_sources
 
     identity = {"U", "B", "G"}
     deck = [
@@ -276,7 +276,7 @@ def test_colored_sources_reads_fetch_land_targets():
 
 
 def test_allocate_basics_fills_colors_left_short_by_other_sources():
-    from app.services.deck_builder import _allocate_basics
+    from app.services.land_base import _allocate_basics
 
     demand = {"R": 50, "G": 50}
     # Duals/rocks already give green 10 sources and red only 2: basics should go red.
@@ -354,7 +354,7 @@ def _lands(deck):
 
 
 def test_modal_double_faced_spell_lands_do_not_count_as_lands():
-    from app.services.deck_builder import _is_land, _land_count
+    from app.services.land_base import _is_land, _land_count
 
     deck = [
         _typed("Sink into Stupor // Soporific Springs", "Instant // Land"),
@@ -415,7 +415,7 @@ async def test_land_count_in_range_is_left_alone():
 
 
 def test_swap_skips_mana_rocks_and_dorks_unless_nothing_else():
-    from app.services.deck_builder import _swap_spells_for_basics
+    from app.services.land_base import _swap_spells_for_basics
 
     deck = [
         _spell("Removal", "{R}"),

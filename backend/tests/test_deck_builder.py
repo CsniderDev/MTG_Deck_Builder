@@ -1,13 +1,8 @@
 import pytest
 
 from app.models.schemas import BuildDeckRequest, MagicCard, RevampDeckRequest
-from app.services.deck_builder import (
-    DECK_SIZE,
-    DeckBuilder,
-    DeckBuilderError,
-    _enforce_gamechanger_limit,
-    _normalize_decklist,
-)
+from app.services.deck_builder import DeckBuilder, DeckBuilderError
+from app.services.decklist import _enforce_gamechanger_limit, _normalize_decklist, DECK_SIZE
 
 
 ATRAXA = {
@@ -631,7 +626,7 @@ async def test_revamp_enforces_35_land_floor_without_cutting_just_added_cards():
 
 def test_next_plan_keeps_prior_plan_unless_explicitly_changed():
     from app.models.schemas import DeckPlan
-    from app.services.deck_builder import _next_plan
+    from app.services.revision_rules import _next_plan
 
     prior = DeckPlan(strategy="Proliferate experience counters.", theme_queries=['o:"experience counter"'])
     notes = []
@@ -717,7 +712,7 @@ async def test_revamp_applies_listed_swaps_the_decklist_missed():
 
 def test_reconcile_only_shows_swap_parts_that_happened():
     from app.models.schemas import DeckSubstitution
-    from app.services.deck_builder import _reconcile_substitutions
+    from app.services.swaps import _reconcile_substitutions
 
     previous = [{"name": "Old Card", "count": 1}, {"name": "Still Here", "count": 1}, {"name": "Forest", "count": 10}]
     final = [MagicCard(name="Still Here", count=1), MagicCard(name="New Card", count=1), MagicCard(name="Forest", count=9)]
@@ -732,7 +727,7 @@ def test_reconcile_only_shows_swap_parts_that_happened():
 
 
 def test_swaps_removing_cards_not_in_the_deck_are_skipped_when_they_overfill_it():
-    from app.services.deck_builder import _apply_listed_swaps
+    from app.services.swaps import _apply_listed_swaps
 
     previous = [{"name": f"Card {i}", "count": 1} for i in range(4)]
     llm_result = {
@@ -775,7 +770,7 @@ async def test_revamp_applies_only_listed_swaps_ignoring_a_drifting_full_list():
 
 def test_land_cutting_swaps_are_undone_before_cutting_unrelated_spells():
     from app.models.schemas import DeckSubstitution
-    from app.services.deck_builder import _revert_land_cutting_swaps
+    from app.services.swaps import _revert_land_cutting_swaps
 
     deck = [MagicCard(name=f"Spell {i}", count=1, type_line="Sorcery") for i in range(64)]
     deck += [MagicCard(name="Mountain", count=33, type_line="Basic Land - Mountain"), MagicCard(name="Draw Spell", count=1, type_line="Sorcery"), MagicCard(name="Other New", count=1, type_line="Sorcery")]
@@ -797,7 +792,7 @@ def test_land_cutting_swaps_are_undone_before_cutting_unrelated_spells():
 
 
 def test_uneven_swap_drops_its_extra_addition_instead_of_trimming_other_cards():
-    from app.services.deck_builder import _apply_listed_swaps
+    from app.services.swaps import _apply_listed_swaps
 
     previous = [{"name": f"Card {i}", "count": 1} for i in range(4)]
     llm_result = {
@@ -814,7 +809,7 @@ def test_uneven_swap_drops_its_extra_addition_instead_of_trimming_other_cards():
 
 
 def test_fit_deck_size_trims_basics_above_the_floor_and_pads_when_short():
-    from app.services.deck_builder import _fit_deck_size
+    from app.services.land_base import _fit_deck_size
 
     deck = [MagicCard(name=f"S{i}", type_line="Sorcery") for i in range(63)] + [MagicCard(name="Mountain", count=37, type_line="Basic Land - Mountain")]
     deck = _fit_deck_size(deck, 99, {"R"}, [])
@@ -825,7 +820,7 @@ def test_fit_deck_size_trims_basics_above_the_floor_and_pads_when_short():
 
 
 def test_swap_removing_more_than_it_adds_keeps_the_extra_card():
-    from app.services.deck_builder import _apply_listed_swaps
+    from app.services.swaps import _apply_listed_swaps
 
     previous = [{"name": f"Card {i}", "count": 1} for i in range(4)]
     llm_result = {
@@ -969,7 +964,7 @@ async def test_revamp_can_lift_the_budget():
 
 
 def test_a_card_added_by_several_swaps_is_only_added_once():
-    from app.services.deck_builder import _apply_listed_swaps
+    from app.services.swaps import _apply_listed_swaps
 
     previous = [{"name": f"Card {i}", "count": 1} for i in range(4)]
     llm_result = {
@@ -987,7 +982,7 @@ def test_a_card_added_by_several_swaps_is_only_added_once():
 
 def test_reconcile_credits_each_added_copy_to_one_swap_only():
     from app.models.schemas import DeckSubstitution
-    from app.services.deck_builder import _reconcile_substitutions
+    from app.services.swaps import _reconcile_substitutions
 
     previous = [{"name": "A", "count": 1}, {"name": "B", "count": 1}]
     final = [MagicCard(name="B"), MagicCard(name="New")]
@@ -1002,7 +997,7 @@ def test_reconcile_credits_each_added_copy_to_one_swap_only():
 def test_costly_swap_keeps_its_job_with_a_cheaper_card_before_being_undone():
     from app.models.schemas import DeckSubstitution
     from app.services.card_pool import CardPool
-    from app.services.deck_builder import _revert_costly_swaps
+    from app.services.swaps import _revert_costly_swaps
 
     deck = [
         MagicCard(name="Keeper", type_line="Creature", price="1.00"),
@@ -1112,7 +1107,7 @@ async def test_budget_enforcement_skips_kept_cards():
 
 
 def test_fit_deck_size_never_trims_a_kept_card():
-    from app.services.deck_builder import _fit_deck_size
+    from app.services.land_base import _fit_deck_size
 
     deck = [MagicCard(name=f"S{i}", type_line="Sorcery") for i in range(64)] + [
         MagicCard(name="Kept", type_line="Sorcery"),
@@ -1124,7 +1119,7 @@ def test_fit_deck_size_never_trims_a_kept_card():
 
 def test_plan_with_only_kept_cards_adopts_the_inferred_strategy():
     from app.models.schemas import DeckPlan
-    from app.services.deck_builder import _next_plan
+    from app.services.revision_rules import _next_plan
 
     prior = DeckPlan(kept_cards=["Kept Card"])
     plan = _next_plan(prior, {"plan": {"changed": False, "strategy": "Go wide.", "theme_queries": ["t:goblin"]}}, [])
@@ -1229,7 +1224,7 @@ async def test_revamp_removes_cards_the_user_asked_to_cut_even_if_the_model_kept
 
 
 def test_requested_cuts_reads_removal_wording():
-    from app.services.deck_builder import _requested_cuts
+    from app.services.revision_rules import _requested_cuts
 
     deck = ["Sol Ring", "Arcane Signet", "Cultivate", "Mana Crypt", "Rhystic Study", "Opt", "Forest"]
     text = (

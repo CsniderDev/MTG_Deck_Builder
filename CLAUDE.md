@@ -103,6 +103,24 @@ React + TS (Vite, 5173)              FastAPI (uvicorn, 8000)
   (`App.tsx` → `handleExistingDeckAction`), which parses a pasted plain-text decklist into `MagicCard[]` and
   calls `revamp` with `previous_version: 0`.
 
+### Backend service modules (`backend/app/services/`)
+
+`deck_builder.py` holds only the `DeckBuilder` orchestration (build, revamp, hydration, commander
+resolution). Its helpers live in focused modules, imported in this order (no module imports a later one,
+and none imports `deck_builder`):
+
+- `land_base.py` — land floor/ceiling (`_MIN_LANDS`/`_MAX_LANDS`), pip counting, basic balancing,
+  `_pad_with_basics`, `_fit_deck_size`.
+- `decklist.py` — `DECK_SIZE`, `_to_card`, `_normalize_decklist`, `_normalize_substitutions`,
+  `_decklist_signature`, `_enforce_gamechanger_limit`.
+- `revision_rules.py` — plan carry-over and theme changes, requested cuts, kept and cut cards.
+- `swaps.py` — applying, reconciling and undoing revision swaps (land-cutting, over-budget, invalid cards).
+
+`revamp()` runs in stages that share a `_RevisionContext`: `_revision_context` (plan, direction, budget,
+kept/cut cards), the LLM call, `_apply_revision_swaps`, then `_finish_revision` (requested cuts, land floor,
+size, basics, `_enforce_revision_budget`). `_revision_pool` builds the candidate pool lazily, once per
+revision. Tests import helpers from the module that defines them.
+
 Builds are assembled from the card pool (see "Deck building pipeline"); revisions go through
 `DeckBuilder._materialize`, which normalizes the LLM's list via `_normalize_decklist` — enforcing singleton rules, exactly 99 cards (98 when a secondary
 commander/partner occupies a second command-zone slot: `DECK_SIZE_WITH_PARTNER`), and mana-weighted basic-land
