@@ -476,7 +476,7 @@ async def build_card_pool(
         if not names:
             return []
         try:
-            return await scryfall.get_collection(names)
+            return await scryfall.get_collection(names, recover=False)
         except (ScryfallError, httpx.HTTPError) as exc:
             logger.warning("Card pool EDHREC lookup failed: %s", exc)
             return []
@@ -580,7 +580,13 @@ async def build_card_pool(
         if data is None:
             continue
         card = consider(data, "theme", "edhrec tag")
-        if card is not None and not card.num_decks and not card.theme_inclusion:
+        rank = (card.data.get("edhrec_rank") if card is not None else None)
+        if (
+            card is not None
+            and not card.num_decks
+            and not card.theme_inclusion
+            and (rank is None or rank >= GEM_MIN_EDHREC_RANK)  # staples like Mind Stone aren't gems
+        ):
             card.tags.add("gem")
 
     # Web research last: real cards (checked above) the model found for this concept.
@@ -849,7 +855,8 @@ def assemble_deck(
         chosen.append(card)
         return True
 
-    picks = [_parse_pick(p) for p in flatten_picks(picks, targets)]
+    raw_picks = picks
+    picks = [_parse_pick(p) for p in flatten_picks(raw_picks, targets)]
     unknown = [ref for ref, _ in picks if pool.get(ref) is None]
     # Copies of "any number" cards (Hare Apparent...) use up nonland slots.
     copies: dict[str, int] = {}
@@ -861,7 +868,13 @@ def assemble_deck(
     while sum(n - 1 for n in copies.values()) > room:
         biggest = max(copies, key=copies.get)
         copies[biggest] -= 1
-    nonland_target -= sum(n - 1 for n in copies.values())
+    extra_copies = sum(n - 1 for n in copies.values())
+    if extra_copies:
+        # The copies replace both theme and role slots: otherwise a 20-copy Hare Apparent
+        # deck keeps every generic ramp/draw card and cuts its best theme cards instead.
+        targets = _scale_roles_for_copies(targets, nonland_target, extra_copies)
+        picks = [_parse_pick(p) for p in flatten_picks(raw_picks, targets)]
+    nonland_target -= extra_copies
     for ref, _ in picks:
         card = pool.get(ref)
         if card is not None:
@@ -949,6 +962,17 @@ def assemble_deck(
         )
     deck.extend(_even_basics(colors, basics_needed))
     return deck
+
+
+def _scale_roles_for_copies(targets: dict[str, int], nonland: int, extra: int) -> dict[str, int]:
+    """Shrink role targets in proportion to the slots extra copies take (to at least 60%)."""
+    scale = (nonland - extra) / nonland if nonland else 1.0
+    scaled = dict(targets)
+    for role in FILL_ROLES:
+        target = targets.get(role, 0)
+        scaled[role] = max(-(-target * 6 // 10), round(target * scale))
+    scaled["theme"] = nonland - extra - sum(scaled[r] for r in FILL_ROLES)
+    return scaled
 
 
 _PICK_COUNT_RE = re.compile(r"^\s*#?(\d+)\s*[x\u00d7*]\s*(\d+)\s*$", re.I)

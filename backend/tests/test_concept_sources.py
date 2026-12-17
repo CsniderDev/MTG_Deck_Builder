@@ -50,7 +50,7 @@ class _Scryfall:
     async def search(self, query, order="edhrec", direction="auto", limit=175):
         return []
 
-    async def get_collection(self, names, count=True):
+    async def get_collection(self, names, count=True, **_):
         return [self.cards[n.lower()] for n in names if n.lower() in self.cards]
 
 
@@ -123,7 +123,8 @@ async def _baylen_pool():
     cards = [
         _card("Hare Apparent", HARE_TEXT),
         _card("Common Card"),
-        _card("Tag Gem"),
+        _card("Tag Gem", rank=9000),
+        _card("Tag Staple", rank=50),
         _card("Tag Land", "Add {R}.", "Land"),
         _card("Web Find", "Whenever a Rabbit enters, draw a card."),
         _card("Off Color", identity=("B",)),
@@ -138,7 +139,7 @@ async def _baylen_pool():
         3,
         theme_recommendations={"Creatures": [{"name": "Hare Apparent", "num_decks": 150, "potential_decks": 163}]},
         tag_recommendations={
-            "Creatures": [{"name": "Tag Gem"}, {"name": "Common Card"}, {"name": "Off Color"}],
+            "Creatures": [{"name": "Tag Gem"}, {"name": "Tag Staple"}, {"name": "Common Card"}, {"name": "Off Color"}],
             "Lands": [{"name": "Tag Land"}],
         },
         researched=[{"name": "Web Find", "why": "Draws off every Rabbit"}, {"name": "Made Up Card", "why": ""}],
@@ -151,6 +152,7 @@ async def test_pool_uses_theme_pages_tag_pages_and_research():
     hare, common, gem, find = (pool.get(n) for n in ("Hare Apparent", "Common Card", "Tag Gem", "Web Find"))
     assert "theme" in hare.roles and round(hare.theme_inclusion, 2) == 0.92 and hare.max_copies > 1
     assert "gem" in gem.tags and "gem" not in common.tags  # common is on the commander's own page
+    assert "gem" not in pool.get("Tag Staple").tags  # popular everywhere, so not a hidden gem
     assert pool.get("Tag Land") is None  # mana bases come from the commander's page
     assert pool.get("Off Color") is None
     assert "researched" in find.tags and find.note == "Draws off every Rabbit"
@@ -175,6 +177,15 @@ async def test_assembly_runs_copies_of_an_any_number_card():
     assert counts["Hare Apparent"] == 15
     assert sum(c.count for c in deck) == 99
     assert any("15 Hare Apparent" in n for n in notes)
+
+
+def test_extra_copies_shrink_role_targets_too():
+    from app.services.card_pool import _scale_roles_for_copies
+
+    targets = {"lands": 36, "ramp": 10, "draw": 8, "removal": 8, "wipe": 2, "theme": 35}
+    scaled = _scale_roles_for_copies(targets, 63, 20)
+    assert (scaled["ramp"], scaled["draw"], scaled["removal"], scaled["wipe"]) == (7, 5, 5, 2)
+    assert scaled["theme"] == 24 and sum(scaled[r] for r in ("ramp", "draw", "removal", "wipe", "theme")) == 43
 
 
 def test_parse_pick_forms():

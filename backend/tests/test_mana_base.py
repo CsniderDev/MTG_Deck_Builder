@@ -164,7 +164,7 @@ class _ColoredScryfall:
             "color_identity": [],
         }
 
-    async def get_collection(self, names):
+    async def get_collection(self, names, **_):
         return [self._card(n) for n in names]
 
     async def search(self, query, order="edhrec", direction="auto", limit=175):

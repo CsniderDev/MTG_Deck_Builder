@@ -112,7 +112,7 @@ class _Scryfall:
                 return cards[:limit]
         return []
 
-    async def get_collection(self, names):
+    async def get_collection(self, names, **_):
         return [_data(name) for name in names]  # EDHREC cards
 
 

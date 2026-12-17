@@ -339,8 +339,12 @@ class ScryfallClient:
 
 
 
-    async def get_collection(self, names: list[str]) -> list[dict]:
-        """Batch-fetch cards by name through ``/cards/collection`` with caching."""
+    async def get_collection(self, names: list[str], recover: bool = True) -> list[dict]:
+        """Batch-fetch cards by name through ``/cards/collection`` with caching.
+
+        ``recover=False`` skips the slow one-by-one lookups of names the batch endpoint
+        missed - for candidate pools, where such names are usually invented.
+        """
         unique_names = list(
             dict.fromkeys(
                 scrubbed
@@ -366,7 +370,7 @@ class ScryfallClient:
             # If the batch keeps failing, queue them all up for individual recovery
             return {"data": [], "not_found": [{"name": n} for n in chunk]}
 
-        recovery_left = _MAX_INDIVIDUAL_RECOVERY
+        recovery_left = _MAX_INDIVIDUAL_RECOVERY if recover else 0
 
         async def recover(name: str) -> Optional[dict[str, Any]]:
             nonlocal recovery_left
@@ -457,7 +461,7 @@ class ScryfallClient:
                     self._collection_cache[lower_name] = card
                     results.append(card)
 
-        if recovery_left <= 0:
+        if recover and recovery_left <= 0:
             self._logger.info(
                 "Collection lookup: stopped one-by-one recovery after %d names", _MAX_INDIVIDUAL_RECOVERY
             )

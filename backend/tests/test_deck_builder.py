@@ -160,7 +160,7 @@ class _StubScryfall:
             "options": [],
         }
 
-    async def get_collection(self, names, count=True):
+    async def get_collection(self, names, count=True, **_):
         if count:
             self.collection_calls += 1
             self.collection_requests.append(list(names))
@@ -517,7 +517,7 @@ def test_bundled_game_changer_list_matches_the_december_2026_update():
 @pytest.mark.asyncio
 async def test_revamp_drops_off_color_cards_instead_of_keeping_them():
     class _OffColorScryfall(_StubScryfall):
-        async def get_collection(self, names, count=True):
+        async def get_collection(self, names, count=True, **_):
             cards = await super().get_collection(names, count)
             for card in cards:
                 if card["name"] == "Lightning Bolt":
@@ -546,7 +546,7 @@ async def test_revamp_drops_off_color_cards_instead_of_keeping_them():
 
 
 class _OffColorBoltScryfall(_StubScryfall):
-    async def get_collection(self, names, count=True):
+    async def get_collection(self, names, count=True, **_):
         cards = await super().get_collection(names, count)
         for card in cards:
             if card["name"] == "Lightning Bolt":
@@ -847,7 +847,7 @@ class _PricedScryfall(_StubScryfall):
 
     PRICES = {"Pricey": "80.00", "Pricey Ramp": "30.00"}
 
-    async def get_collection(self, names, count=True):
+    async def get_collection(self, names, count=True, **_):
         cards = await super().get_collection(names, count)
         for card in cards:
             if card["name"] in _BASICS:

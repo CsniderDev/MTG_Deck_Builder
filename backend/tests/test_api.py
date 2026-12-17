@@ -39,7 +39,7 @@ class _StubScryfall:
             return ["Atraxa, Praetors' Voice", "Atraxa, Grand Unifier"]
         return []
 
-    async def get_collection(self, names: list[str]) -> list[dict[str, Any]]:
+    async def get_collection(self, names: list[str], **_) -> list[dict[str, Any]]:
         return [
             {
                 "id": f"id-{name.lower().replace(' ', '-')}",

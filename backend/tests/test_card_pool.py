@@ -47,7 +47,7 @@ class _PoolScryfall:
                 return cards[:limit]
         return []
 
-    async def get_collection(self, names):
+    async def get_collection(self, names, **_):
         return [self.collection[n] for n in names if n in self.collection]
 
 
