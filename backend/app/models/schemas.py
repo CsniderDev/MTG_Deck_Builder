@@ -76,6 +76,12 @@ class DeckPlan(BaseModel):
     # Cards taken out by a revision or by reverting the swap that added them: later
     # revisions must not add them back unless a change request names them.
     cut_cards: list[str] = Field(default_factory=list, max_length=300)
+    # EDHREC theme slugs that match the concept (e.g. "energy", "hare-apparent"); their
+    # pages seed the candidate pool for builds and revisions.
+    edhrec_themes: list[str] = Field(default_factory=list, max_length=4)
+    # Real cards the LLM's web research found for the concept, offered again in revisions
+    # without repeating the search.
+    research_cards: list[str] = Field(default_factory=list, max_length=60)
 
 
 class RevampDeckRequest(BaseModel):

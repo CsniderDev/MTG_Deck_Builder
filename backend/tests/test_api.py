@@ -109,6 +109,9 @@ class _StubLLM:
     async def revamp_deck(self, **_):
         return self._payload
 
+    async def research_cards(self, **_):
+        return None
+
 
 @pytest.fixture
 def client(monkeypatch):

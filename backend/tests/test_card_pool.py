@@ -4,6 +4,7 @@ from datetime import date
 import pytest
 
 from app.services.card_pool import (
+    EXPLORE_KEEP,
     CardPool,
     assemble_deck,
     build_card_pool,
@@ -314,9 +315,9 @@ def test_flatten_grouped_picks_puts_role_targets_then_theme_then_extras():
 
 def test_assemble_keeps_the_models_exploration_picks_when_trimming():
     pool = _assembly_pool()
-    for i in range(8):
+    for i in range(15):
         pool.add(_card(f"New Card {i}", rank=None), role="theme", tag="new")
-    theme = [f"Theme {i}" for i in range(30)] + [f"New Card {i}" for i in range(8)]  # 38 for 32 slots
+    theme = [f"Theme {i}" for i in range(30)] + [f"New Card {i}" for i in range(15)]  # 45 for 32 slots
     picks = {
         "ramp": [f"ramp {i}" for i in range(10)],
         "draw": [f"draw {i}" for i in range(10)],
@@ -327,8 +328,8 @@ def test_assemble_keeps_the_models_exploration_picks_when_trimming():
     deck = assemble_deck(pool, picks, TARGETS, 99, {"W", "U"}, 3, [])
     names = {c.name for c in deck}
     assert sum(c.count for c in deck) == 99
-    # 6 of the model's [new] picks survive even though they were listed last.
-    assert sum(1 for n in names if n.startswith("New Card")) == 6
+    # EXPLORE_KEEP of the model's [new] picks survive even though they were listed last.
+    assert sum(1 for n in names if n.startswith("New Card")) == EXPLORE_KEEP
 
 
 @pytest.mark.asyncio

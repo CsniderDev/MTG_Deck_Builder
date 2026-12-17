@@ -229,6 +229,9 @@ class _StubLLM:
     async def revamp_deck(self, **kwargs):
         return self._payload
 
+    async def research_cards(self, **kwargs):
+        return None
+
 
 @pytest.mark.asyncio
 async def test_build_with_llm_returns_llm_source():

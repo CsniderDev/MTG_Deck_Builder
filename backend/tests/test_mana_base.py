@@ -201,6 +201,9 @@ class _FixedLLM:
     async def plan_deck(self, **kwargs):
         return {"strategy": "test", "targets": {"lands": 36}, "theme_queries": ["o:test"]}
 
+    async def research_cards(self, **kwargs):
+        return None
+
     async def select_cards(self, **kwargs):
         return {"picks": list(self.PICKS), "explanation": "test", "notes": []}
 

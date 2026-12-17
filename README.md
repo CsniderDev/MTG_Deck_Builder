@@ -166,6 +166,7 @@ Backend settings come from environment variables, optionally loaded from
 | `SCRYFALL_BASE_URL`  | `https://api.scryfall.com`    | Override for testing/mocking.        |
 | `EDHREC_BASE_URL`    | `https://json.edhrec.com`     | Override for testing/mocking.        |
 | `HTTP_TIMEOUT_SECONDS` | `20.0`                      | httpx timeout for outbound requests. |
+| `LLM_WEB_RESEARCH`   | `true`                        | Let the LLM search the web for cards that fit a concept (one extra LLM call per concept build and per theme-changing revision). |
 
 ---
 
@@ -314,93 +315,141 @@ Polite async wrapper over the Scryfall REST API.
 
 ### `backend/app/services/edhrec.py`
 
-Async client for EDHREC's public JSON pages.
+Async client for EDHREC's public JSON pages (cached per process).
 
 - `EDHRecError` — raised on 404/500.
 - `commander_to_slug(name)` — normalizes a commander name into EDHREC's URL
   slug (lowercase, strip apostrophes, hyphenate, take the front face of
-  split/MDFC names).
+  split/MDFC names). `theme_to_slug(name)` does the same for themes
+  ("+1/+1 Counters" -> `plus-1-plus-1-counters`).
 - `EDHRecClient`
   - `commander_page(commander_name)` — `GET /pages/commanders/<slug>.json`.
+  - `commander_theme_page(commander_name, theme_slug)` — the commander's decks
+    of one theme, e.g. `/pages/commanders/baylen-the-haymaker/hare-apparent.json`.
+  - `tag_page(theme_slug)` — a theme across all commanders, `/pages/tags/<slug>.json`.
+  - `extract_themes(page)` (static) — the commander's themes from
+    `panels.taglinks` (`name`, `slug`, `count`), most played first.
   - `extract_recommendations(page)` (static) — flattens
     `container.json_dict.cardlists` into `{category_header: [card_dict, …]}`,
-    keeping `name`, `num_decks`, `synergy`, `salt`, `label`, etc. Skips
-    empty groups.
+    keeping `name`, `num_decks`, `potential_decks`, `synergy`, `lift`,
+    `trend_zscore`, `salt`, `label`. Skips empty groups and tag pages'
+    commander lists.
 
-### `backend/app/services/llm.py`
+### `backend/app/services/llm.py` and `llm_providers.py`
 
-Gemini wrapper. Returns `None` instead of raising when disabled, so callers
-can fall back gracefully.
+`LLMService` owns the prompts, retries, JSON parsing, the daily call budget and
+the circuit breaker; the vendor call is an adapter in `llm_providers.py`
+(`GeminiProvider` / `OpenAIProvider`, chosen by `LLM_PROVIDER`). Every public
+method returns `None` instead of raising when the LLM is disabled or fails, so
+callers can fall back gracefully.
 
-- `_DECK_SCHEMA_INSTRUCTIONS` — the JSON contract appended to every prompt:
-  schema, singleton rule, color identity rule, "user concept is primary
-  direction" rule.
-- `_gamechanger_block(limit, gamechangers)` — formats the bracket-specific
-  game-changer rule and the full list for the prompt.
-- `LLMService`
-  - `__init__()` — reads the API key; instantiates a `genai.Client` when
-    `gemini_api_key` is set and logs `LLMService initialized with model=...`.
-  - `enabled` — property reflecting whether a key was configured.
-  - `build_deck(commander, bracket, bracket_description, user_prompt,
-    recommendations, gamechanger_limit, gamechangers)` — composes the prompt
-    via `_build_prompt` and parses the JSON response.
-  - `revamp_deck(...)` — analogous prompt for editing an existing decklist.
-  - `_build_prompt(...)` — assembles commander metadata, bracket text,
-    game-changer block, the user's concept (marked as primary direction),
-    and a compact EDHREC pool.
-  - `_generate_json(prompt)` — calls
-    `client.aio.models.generate_content(...)` with
-    `GenerateContentConfig(response_mime_type="application/json")` to force
-    structured output. Logs request size, response size, and on failure logs
-    the `finish_reason` / `prompt_feedback` (empty output) or the first 500
-    chars of unparseable text (JSON failure).
-  - `_extract_json(text)` (static) — strips Markdown fences if present and
-    parses the first `{...}` block; tolerant of trailing prose.
+- `plan_deck(...)` — strategy, role targets, Scryfall theme queries, avoid
+  queries, and the commander's EDHREC themes that match the concept.
+- `research_cards(commander, concept, strategy)` — searches the web (Gemini:
+  Google Search grounding; OpenAI: the `web_search` tool) for cards that make
+  the concept work. Off with `LLM_WEB_RESEARCH=false`.
+- `select_cards(...)` — picks pool numbers by role: the core from proven EDHREC
+  cards, 10-15 exploration slots for new, gem and researched cards, and copy
+  counts for "any number" cards.
+- `plan_revision(...)` — decides whether a change request adds a subtheme or
+  changes the game plan.
+- `revamp_deck(...)` — asks for swaps against the current deck. The change
+  request comes first; the plan guides additions; the model states a
+  `request_analysis` before its swaps. `feedback` is set on the one retry when
+  the first answer changed nothing.
+- `_generate_json(prompt, research=False)` — the shared call path (budget,
+  circuit breaker, retries on transient errors, tolerant JSON extraction).
 
 ### `backend/app/services/deck_builder.py`
 
-Orchestrates the build pipeline. Holds module-level constants `DECK_SIZE = 99`,
-`_BASIC_BY_COLOR` (color → basic-land name), and `_BASIC_NAMES`.
+Orchestration only: the `DeckBuilder` class and the request-level glue. The
+helpers it relies on live in the modules below, which import in one direction
+(`land_base` → `decklist` → `revision_rules` → `swaps` → `deck_builder`) and
+never import `deck_builder` back.
 
 - `DeckBuilderError` — surfaced to the HTTP layer as 400.
+- `_rules_lists(request)` — the request's banned list and game-changer list,
+  falling back to the bundled `GAMECHANGERS`.
 - `DeckBuilder`
-  - `__init__(scryfall, edhrec, llm)` — stores the three clients.
-  - `build(request)` — resolves the commander, fetches recommendations, then
-    branches on `request.prompt`:
-    - Non-empty prompt: requires `llm.enabled`; raises `DeckBuilderError` if
-      Gemini is disabled or returns `None`.
-    - Empty prompt: skips the LLM entirely.
-    The result is handed to `_materialize`.
-  - `revamp(request)` — sends the previous decklist plus the change request
-    to `llm.revamp_deck`. If the LLM is unavailable, falls back to a fresh
-    heuristic build and prepends an explanatory note.
-  - `_resolve_commander(name)` — wraps `ScryfallError` as `DeckBuilderError`.
-  - `_fetch_recommendations(name)` — wraps `EDHRecError` and returns `{}` so
-    downstream code can still produce a basic-land heavy fallback.
-  - `_materialize(llm_result, commander_card, recommendations, bracket)` —
-    chooses between the LLM list and `_heuristic_decklist`, enforces the
-    game-changer limit on the raw list, then runs `_normalize_decklist`.
-    Returns `(decklist, explanation, source, notes)`.
+  - `build(request)` — resolves the command zone, then runs plan → card pool →
+    LLM selection → `assemble_deck` (or the heuristic assembly without a
+    concept), enforces the land count, basic balance and budget, and hydrates
+    every card from Scryfall.
+  - `revamp(request)` — runs in stages that share a `_RevisionContext`:
+    - `_revision_context` — plan, theme change (`plan_revision`), budget,
+      kept and cut cards, requested cuts.
+    - the LLM call (`llm.revamp_deck`), which returns swaps.
+    - `_apply_revision_swaps` — applies the swaps to the current deck,
+      validating every added card.
+    - `_finish_revision` — forces requested cuts, then the land floor, deck
+      size, basic balance and `_enforce_revision_budget`.
+    - `_revision_pool` builds the candidate pool lazily, once per revision.
+  - Responses are cached for `response_cache_ttl_seconds`, keyed by the
+    request's meaningful fields.
 
-Module-level helpers:
+### `backend/app/services/land_base.py`
 
-- `_to_card(card)` — builds the commander `MagicCard` row.
-- `_normalize_decklist(raw_list, commander_card, notes)` — dedupes by
-  lowercased name, enforces singleton for non-basics, drops duplicate
-  commander entries, trims excess, and pads with `_pad_with_basics` until
-  the deck contains exactly 99 cards.
-- `_trim_to_size(deck, target)` — first drops surplus basics, then pops the
-  last inserted non-basic until the count is correct.
-- `_pad_with_basics(deck, commander_card, needed)` — cycles through the
-  commander's color identity (or `Wastes` for colorless) to top up to 99.
-- `_enforce_gamechanger_limit(raw_list, bracket, notes)` — keeps the first
-  `gamechanger_limit(bracket)` game-changer entries and discards the rest,
-  appending a `notes` entry.
-- `_heuristic_decklist(commander_card, recommendations, bracket)` — walks
-  the EDHREC categories, deduping and respecting the game-changer cap, until
-  ~65 non-land picks are collected.
-- `_heuristic_explanation(commander_card, recommendations)` — produces a
-  short paragraph for the response when no LLM is used.
+Land count and basic-land balancing.
+
+- `_MIN_LANDS` / `_MAX_LANDS` (35 / 40), `_land_count`.
+- `_swap_spells_for_basics`, `_remove_lands`, `_trim_to_size` — move the
+  land count into range without touching protected cards.
+- `_color_pips`, `_deck_color_pips`, `_colored_sources`, `_allocate_basics`,
+  `_balance_basic_lands` — split basics by the deck's colored pips, counting
+  existing sources (nonland rocks and dorks count for less than a land).
+- `_pad_with_basics`, `_fit_deck_size` — fill or trim to the exact deck size.
+
+### `backend/app/services/decklist.py`
+
+Card conversion and normalization shared by builds and revisions.
+
+- `DECK_SIZE` (99), `DECK_SIZE_WITH_PARTNER` (98), `_deck_size`.
+- `_to_card`, `_to_image_uris`, `_to_card_faces` — Scryfall data → `MagicCard`.
+- `_normalize_decklist` — singleton rules, drops command-zone duplicates,
+  trims or pads to the exact size.
+- `_normalize_substitutions` — parses the LLM's swap blocks.
+- `_enforce_gamechanger_limit` — applies the bracket's Game Changer, fast
+  mana, mass land denial and extra-turn limits to a revised list.
+- `_decklist_signature` — decides whether a revision changed the deck.
+
+### `backend/app/services/revision_rules.py`
+
+Rules that carry a deck's intent across revisions.
+
+- `_next_plan`, `_carry_plan` — keep the `DeckPlan` unless the revision
+  explicitly changes it.
+- `_wants_direction_change`, `_parse_direction`, `_direction_plan` — subtheme
+  and theme changes.
+- `_requested_cuts`, `_force_requested_cuts` — cards the change request asks
+  to remove, forced out if the model ignored them.
+- `_replace_blocked_additions`, `_next_cut_cards` — removed cards stay out.
+- `_kept_cards`, `_protect_locked_cards` — reverted cards stay in.
+
+### `backend/app/services/swaps.py`
+
+Applying and tidying the swaps a revision proposes.
+
+- `_apply_listed_swaps`, `_swaps_from_decklist_diff` — apply the model's
+  swaps to the current deck (a full list is converted into swaps first).
+- `_reconcile_substitutions` — shows only the swap parts that happened.
+- `_revert_land_cutting_swaps`, `_revert_costly_swaps`, `_undo_swap` — undo
+  swaps that break the land floor or the budget.
+- `_drop_invalid_revamp_cards` — drops additions that fail validation.
+
+### `backend/app/services/card_pool.py`, `concept_sources.py` and `budget.py`
+
+- `card_pool.py` — `build_card_pool` gathers numbered candidates checked for
+  legality, identity and bracket rules: the commander's EDHREC page and its
+  theme pages for the concept (`[edh NN%]` / `[theme NN%]` = share of decks
+  running the card), the theme's cross-commander page (unplayed cards become
+  `gem`s), web-research finds (`researched`), Scryfall role and theme searches,
+  and new cards. `assemble_deck` turns the model's picks into an exact-size
+  deck, including multiple copies of "any number" cards such as Hare Apparent.
+  `render_revision_candidates` lists what a revision may add, by section.
+- `concept_sources.py` — `match_edhrec_themes` (concept -> the commander's
+  EDHREC theme slugs) and `research_entries` (cleans up web-research results).
+- `budget.py` — `parse_budget` reads a cap from the concept or change
+  request; `enforce_budget` swaps the priciest cards for cheaper same-role ones.
 
 ### `backend/tests/`
 

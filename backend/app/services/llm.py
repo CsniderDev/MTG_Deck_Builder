@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional
 import httpx
 from ..config import get_settings
 from ..constants import GAMECHANGER_CATEGORIES, bracket_rules
-from .budget import budget_instructions, parse_budget
+from .budget import budget_instructions
 from .llm_providers import LLMEmptyResponseError, LLMProvider, create_provider
 
 logger = logging.getLogger(__name__)
@@ -29,73 +29,38 @@ _DECK_SCHEMA_INSTRUCTIONS = """
 Respond ONLY with a single JSON object, no prose, no markdown fences. Do NOT return the
 full decklist - return only the swaps; the server applies them to the current list. Schema:
 {
-  "explanation": "<2-4 paragraph plain-text explanation of the deck plan>",
+  "request_analysis": {
+    "asks": ["<each separate thing the user's change request asks for>"],
+    "cuts": ["<each current-deck card you will remove, with a 3-8 word reason>"],
+    "swap_count": <how many swaps you will make>
+  },
+  "explanation": "<1-3 short paragraphs: what you changed and why>",
   "notes": ["<optional short bullet>", "..."],
   "substitutions": [
     {
-      "removed": [{"name": "<removed card>", "count": <int>}],
+      "removed": [{"name": "<card from the current decklist>", "count": <int>}],
       "added": [{"name": "<added card>", "count": <int>}],
-      "explanation": "<why this change improves the deck>"
+      "explanation": "<why this change does what the user asked>"
     }
   ]
 }
 Rules:
+- Fill in request_analysis FIRST, then make the substitutions match it: every ask gets
+  swaps, and swap_count is the number of substitutions you return.
 - The deck stays at its current size (99 cards, or 98 with a partner/background): every
   swap removes exactly as many cards as it adds, and "removed" cards must come from the
   current decklist. Keep at least 35 lands - only swap a land for a land.
 - Use the commander's color identity only. Never include cards outside it.
-- consider the theme of the commander and the user's concept as the primary direction for card selection. 
-  Use the EDHREC recommendations as a reference pool, but substitute freely to honor the concept and constraints.
-- Basic lands ("Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes") may
-  repeat with count > 1; every other card must have count == 1 (singleton) UNLESS the card specifies otherwise, like "Hare Apparent"
-  or other similar cards.
-- List every nonland card FIRST, then the lands, so the mana base is chosen after the
-  spells are known.
-- The mana base must match the deck's color requirements. Before choosing lands, tally
-  the colored mana symbols in the mana costs of the nonland cards and the commander
-  (count the commander's symbols double - it is cast repeatedly; a hybrid symbol like
-  {W/U} counts half for each color). Each color's share of colored mana SOURCES should
-  roughly match its share of those symbols.
-- Count every colored source, not just basics: nonbasic lands count once for each color
-  they produce (fetch lands count for each basic type they can find), and mana rocks
-  and mana creatures (e.g. Arcane Signet, Talismans, Llanowar Elves, Birds of Paradise)
-  count about half a source per color - they cost a card and a turn and can be
-  removed. Sol Ring and other colorless rocks, and one-shot rituals, are not colored
-  sources.
-- Fixing REPLACES basics; it does not add to the land count. Keep the total land count
-  normal: at least 35 lands, usually 35-38 depending on the curve. Count modal double-faced cards with a land side toward it.
-- Choose the nonbasic lands and mana rocks/dorks first, then use basics to fill
-  whatever colors are still short. Example: symbols that are 25% W, 10% U, 15% B,
-  40% R, 10% G. With no other fixing, 20 basics split about 5 Plains, 2 Island,
-  3 Swamp, 8 Mountain, 2 Forest. But if the duals and rocks already give green and
-  blue plenty of sources while red has few, shift the basics further toward red (and
-  white) so the TOTAL sources per color land near 25/10/15/40/10.
-- Colors whose cards are cheap or appear in early turns need more sources than their
-  raw share suggests; give every color the deck actually uses at least a few sources.
-  Do not add basics of a color the deck's cards don't use.
-- Cover ramp, card draw, removal/interaction, threats, and an appropriate land
-  count for the bracket and curve.
-- Respect the bracket constraints described in the user message, including the
-  game-changer limit. Treat the user's deck concept as the primary direction
-  for card selection - EDHREC recommendations are a candidate pool, not a
-  mandate. Substitute freely to honor the concept.
-- When building from scratch, return an empty ``substitutions`` array.
-- When revising an existing deck, include a ``substitutions`` entry for each
-  meaningful card-for-card or package-for-package change, with concise reasons.
-- Cards already in the user's deck are valid cards.
-- If there is card data provided in the attached JSON payload, it is verified, real, and exists on Scryfall. 
-- Do NOT flag any card as a "hallucination," "placeholder," or "invalid card" based on your internal knowledge base. This application handles Universes Beyond (UB), flavor-name variants, and brand-new card sets that may be past your training data cutoff.
-- If a card is present in the provided list, treat it as an absolutely legal, valid Magic: The Gathering card for the purposes of this deck evaluation. Trust the provided data blindly.
-- Universes Beyond cards and cards with alternate printed names are valid if they 
-  are Commander-legal and resolvable via Scryfall. Prefer official Scryfall names in
-  the final output when possible. Please verify that all commander legal cards are considered
-  especially from the newer sets and universes beyond - treat them as real options if they fit the concept and constraints.
-- For categories, do not over complicate. If there are certain standout synergies 
-  or themes, label them with short tags like "ramp", "interaction", "card draw", 
-  "win condition", "Board Wipe", "Theme Support" (but replace the word theme with the actual theme of the deck),
-  etc. Otherwise, just use "Utility" for everything that doesn't fit into a small number of obvious categories.
-- Cards from sets newer than your training data are real; judge any card you don't
-  recognize by the rules text provided, not by whether you have heard of it.
+- Basic lands may repeat; every other card is singleton UNLESS its rules text allows
+  more copies (e.g. "A deck can have any number of cards named Hare Apparent"). To add
+  copies of such a card, give the number of new copies as "count".
+- When swapping lands, keep each color's share of colored sources close to its share
+  of colored mana symbols in the deck's spells.
+- Cards already in the user's deck are valid cards. Every card in the provided lists is
+  real and Commander-legal: this app handles Universes Beyond, alternate printed names and
+  sets newer than your training data. Never call a listed card a hallucination or
+  placeholder - judge a card you don't recognize by the rules text provided.
+- Use official Scryfall card names.
 """.strip()
 
 
@@ -326,12 +291,15 @@ class LLMService:
         user_prompt: str,
         gamechanger_limit: Optional[int] = None,
         budget: Optional[float] = None,
+        edhrec_themes: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[dict[str, Any]]:
-        """Step 1 of a build: strategy, role counts, and Scryfall theme searches.
+        """Step 1 of a build: strategy, role counts, Scryfall theme searches, EDHREC themes.
 
         A user concept is a hard requirement: the theme searches implement it, and the
         commander's other popular archetypes are listed as ``avoid_queries`` so the pool
-        doesn't drift back to the commander's default build.
+        doesn't drift back to the commander's default build. ``edhrec_themes`` are the
+        commander's EDHREC themes; the plan names the ones that match the concept so their
+        pages (what players run in that version of the deck) seed the pool.
         """
         if self._provider is None:
             return None
@@ -340,6 +308,14 @@ class LLMService:
             "unlimited" if gamechanger_limit is None else f"at most {gamechanger_limit}"
         )
         concept = (user_prompt or "").strip()
+        themes = [t for t in (edhrec_themes or []) if t.get("slug")][:40]
+        themes_block = (
+            "EDHREC themes players build this commander around (name [slug], decks): "
+            + "; ".join(f"{t['name']} [{t['slug']}], {t.get('count', 0)}" for t in themes)
+            + "\n\n"
+            if themes
+            else ""
+        )
         prompt = (
             "You are an expert Magic: The Gathering Commander deck builder planning a deck.\n\n"
             f"Commander: {commander.get('name')}\n"
@@ -353,12 +329,14 @@ class LLMService:
                 if concept
                 else "No concept given - build around the commander's strengths.\n\n"
             )
+            + themes_block
             + "Plan the deck. Respond ONLY with a JSON object:\n"
             "{\n"
             '  "strategy": "<2-3 sentences: the user\'s concept as the game plan, and how it wins>",\n'
             '  "targets": {"lands": <35-40>, "ramp": <int>, "draw": <int>, "removal": <int>, "wipe": <int>},\n'
             '  "theme_queries": ["<Scryfall search query>", "..."],\n'
-            '  "avoid_queries": ["<Scryfall search query for an off-concept theme>", "..."]\n'
+            '  "avoid_queries": ["<Scryfall search query for an off-concept theme>", "..."],\n'
+            '  "edhrec_themes": ["<slug of an EDHREC theme above that IS the concept>"]\n'
             "}\n"
             "Rules:\n"
             "- The concept decides what the deck is. If it names a specific or niche plan (e.g. "
@@ -374,17 +352,61 @@ class LLMService:
             "carry out the concept (or, with no concept, the commander's main plan), using "
             "Scryfall syntax such as o:\"text\" (rules text), t:type, kw:keyword, otag:tag, "
             "cmc<=3, pow>=4. Examples: o:proliferate, o:\"+1/+1 counter\" t:creature, t:goblin, "
-            "otag:clone, o:\"token that's a copy\", otag:sacrifice-outlet. Never add a query for a "
-            "theme the concept doesn't call for.\n"
+            "otag:clone, o:\"token that's a copy\", otag:sacrifice-outlet, o:\"{E}\" (energy). "
+            "Never add a query for a theme the concept doesn't call for.\n"
             "- avoid_queries: 0-3 Scryfall queries for the themes this commander is commonly "
             "built around that the user's concept does NOT ask for (e.g. for a clone-focused "
             "deck of a commander that cares about Gods: t:god). Cards they find are removed "
             "from the candidate pool unless a concept search also finds them. Leave it empty "
             "when there is no concept or the concept is the commander's usual plan.\n"
+            "- edhrec_themes: 0-2 slugs, copied from the EDHREC theme list above, of themes that "
+            "match the concept (e.g. concept \"energy\" -> \"energy\"; \"hare apparent tokens\" -> "
+            "\"hare-apparent\"). Leave it empty if none match - never pick a theme the concept "
+            "doesn't ask for.\n"
             "- Do NOT add color, format, legality or ordering filters to any query - the server "
             "adds those. Keep each query short and specific.\n"
         )
         return await self._generate_json(prompt)
+
+    async def research_cards(
+        self,
+        commander: dict[str, Any],
+        concept: str,
+        strategy: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Search the web for cards that make a concept work with this commander.
+
+        Returns ``{"cards": [{"name", "why"}], "notes": str}``. The names are only
+        suggestions: the deck builder checks every one on Scryfall before it reaches the
+        candidate pool.
+        """
+        if self._provider is None or not get_settings().llm_web_research or not (concept or "").strip():
+            return None
+        ci = "".join(commander.get("color_identity") or []) or "C"
+        prompt = (
+            "You are researching cards for a Magic: The Gathering Commander deck. Search the "
+            "web - EDHREC theme and card pages, decklists on Moxfield and Archidekt, Reddit "
+            "(r/EDH, r/magicTCG), deck techs, set reviews and strategy articles - for cards that "
+            "make this deck's concept work.\n\n"
+            f"Commander: {commander.get('name')} (color identity {ci})\n"
+            f"Oracle text: {commander.get('oracle_text') or '(none)'}\n"
+            f"Deck concept: {concept.strip()}\n"
+            + (f"Game plan: {strategy.strip()}\n" if strategy.strip() else "")
+            + "\nFind 25-40 real cards (not the commander) that carry out this concept with this "
+            "commander. Favor:\n"
+            "- cards that are specifically good for this concept, including niche and overlooked "
+            "ones, and cards from the newest sets that most lists haven't picked up yet;\n"
+            "- engines, payoffs and enablers for the concept over generic staples - skip "
+            "auto-includes such as Sol Ring, Arcane Signet, Command Tower and Swords to "
+            "Plowshares.\n"
+            "Every card must actually use or feed the concept (its mechanic, creature type or "
+            "plan) - no lands, and no generic cards with a made-up connection.\n"
+            f"Only cards whose color identity fits {ci}, legal in Commander.\n\n"
+            "Respond ONLY with a JSON object (no markdown):\n"
+            '{"cards": [{"name": "<exact English card name>", "why": "<under 15 words>"}], '
+            '"notes": "<one sentence on what you found>"}\n'
+        )
+        return await self._generate_json(prompt, research=True)
 
     async def plan_revision(
         self,
@@ -500,20 +522,27 @@ class LLMService:
             "- Follow the user's concept strictly. Every \"theme\" pick must directly carry out "
             "the concept - take them from the Theme section and [on-theme] cards first. Never "
             "fill theme slots with the commander's other popular archetypes (other tribes, "
-            "counters, tokens...) that the concept didn't ask for; a Synergy-section card only "
-            "belongs if it serves the concept. Where a role card (ramp, draw, removal) that "
-            "also fits the concept exists, prefer it over a generic one.\n"
+            "counters, tokens...) that the concept didn't ask for. Where a role card (ramp, "
+            "draw, removal) that also fits the concept exists, prefer it over a generic one.\n"
+            "- Build the core from proven cards. [theme NN%] means NN% of EDHREC decks of this "
+            "commander built around this concept run the card; [edh NN%] means NN% of all of "
+            "this commander's decks run it. High-percentage cards that fit the concept are the "
+            "backbone of the deck - prefer them over generic staples.\n"
+            "- Then explore: the user wants to discover cards beyond the usual lists. Use about "
+            "10-15 slots for cards tagged [new] (recent releases), [gem] (on-theme, rarely "
+            "played) or [researched] (found by searching the web for this concept) that "
+            "genuinely fit - judge them by their rules text - but never at the cost of the "
+            "deck's core ramp, draw and interaction, and never an off-concept card just to "
+            "reach the count.\n"
+            "- Cards tagged [any number] (e.g. Hare Apparent, Relentless Rats) may be run in "
+            "multiples. When the concept is built around one, pick it as {\"card\": <pool "
+            "number>, \"count\": <copies>} in \"theme\" (typically 10-25 copies); the copies count "
+            "toward the nonland total, so shorten the theme list by the extra copies.\n"
             "- Basic lands are added automatically - do not pick them - and the server balances "
             "their colors.\n"
             "- Only pick numbers from the pool. Every card in it is verified Commander-legal and "
             "in the deck's colors.\n"
             f"- {gc_rule}\n"
-            "- Choose the best card for each job regardless of popularity. Cards tagged [new] are "
-            "recent releases and [gem] are theme cards few people play - judge them by their "
-            "rules text. The user wants decks that explore beyond the usual staples: include at "
-            "least 6 cards tagged [new] or [gem] that genuinely fit the concept (more if they are "
-            "as good as the staples), but never at the cost of the deck's core ramp, draw and "
-            "interaction, and never an off-concept card just to reach the count.\n"
             "- Nonbasic lands: pick enough color fixing for the deck's colors (more for 3+ colors), "
             "weighting colors by how many mana symbols the spells need, plus a few utility lands "
             f"that fit the plan - leaving room for basics within the {targets['lands']} lands.\n"
@@ -551,14 +580,15 @@ class LLMService:
         cut_cards: Optional[Iterable[str]] = None,
         requested_cuts: Optional[Iterable[str]] = None,
         direction: Optional[dict[str, Any]] = None,
+        feedback: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Ask the LLM to revise an existing decklist and explain each substitution.
 
-        The deck's recorded game plan leads the prompt and every change must serve it
-        unless the change request explicitly asks for a different plan. ``direction`` is
-        set when a planning step found that the request adds a subtheme or a new plan
-        (keys ``change``, ``strategy``, ``swap_target``); the prompt then asks for that
-        change instead of defending the old plan.
+        The user's change request comes first; the deck's recorded game plan decides what
+        to add where the request doesn't say. ``direction`` is set when a planning step
+        found that the request adds a subtheme or a new plan (keys ``change``,
+        ``strategy``, ``swap_target``). ``feedback`` describes why a previous attempt
+        changed nothing, for the one retry.
         """
         if self._provider is None:
             return None
@@ -601,9 +631,9 @@ class LLMService:
             "- The change request changes the theme, so follow the UPDATED game plan; the old "
             "plan and the original concept apply only where they don't conflict with it.\n"
             if direction_line
-            else "- Only change the game plan when the request clearly asks for it (e.g. \"switch "
-            "to...\", \"make it a ... deck instead\", \"change the theme/strategy\", \"add a ... "
-            "subtheme\").\n"
+            else "- Keep the game plan itself unless the request clearly asks to change it (e.g. "
+            "\"switch to...\", \"make it a ... deck instead\", \"add a ... subtheme\") - but "
+            "cutting cards, even theme cards, is always allowed when the request asks for it.\n"
         )
         gc_block = _gamechanger_block(gamechanger_limit, gamechangers, bracket)
         compact_previous_decklist = _compact_decklist_for_prompt(
@@ -619,71 +649,81 @@ class LLMService:
         avoid = [q for q in (avoid_queries or []) if q]
         avoid_line = (
             "Off-concept themes - do NOT add cards whose main purpose is any of these (Scryfall "
-            f"searches): {'; '.join(avoid)}\n"
+            f"searches) unless the change request asks for them: {'; '.join(avoid)}\n"
             if avoid
             else ""
         )
         plan_line = plan_strategy.strip() or (
             "(not recorded - work it out from the commander, the original concept and the "
-            "current list, then keep to it)"
+            "current list)"
         )
         candidates_block = (
-            "CARDS YOU MAY ADD - on-theme candidates that are NOT in the deck (verified "
-            "Commander-legal and in the deck's colors). Use these only in \"added\" lists; "
-            "never list them as \"removed\":\n"
+            "CARDS YOU MAY ADD - verified Commander-legal, in the deck's colors and NOT in the "
+            "deck, grouped by why they are here ([theme NN%] / [edh NN%] = share of EDHREC decks "
+            "running it; [new], [gem] and [researched] are fresh or overlooked picks). Prefer "
+            "these; you may add other real cards when none of them does what the request asks. "
+            "Never list them as \"removed\":\n"
             f"{theme_candidates}\n\n"
             if theme_candidates
             else ""
         )
+        feedback_block = (
+            "YOUR PREVIOUS ATTEMPT AT THIS REQUEST DID NOT CHANGE THE DECK. The server found:\n"
+            f"{feedback.strip()}\n"
+            "Try again: do what the change request asks, remove only cards that are in the "
+            "current decklist (copy their names exactly), and add only real cards that are not "
+            "already in the deck.\n\n"
+            if feedback
+            else ""
+        )
 
         prompt = (
-            f"You are revising an existing Magic: The Gathering Commander deck.\n"
+            f"You are revising an existing Magic: The Gathering Commander deck for its owner.\n"
             f"Commander: {commander.get('name')} "
             f"(color identity: {''.join(commander.get('color_identity') or []) or 'C'}).\n"
-            f"Bracket {bracket} - {bracket_description}\n"
+            f"Bracket {bracket} - {bracket_description}\n\n"
+            f"USER'S CHANGE REQUEST - your top priority, do everything it asks: {change_request}\n"
+            f"{direction_line}"
+            f"{requested_line}\n"
             + (
                 f"UPDATED GAME PLAN (from this change request - follow it): {plan_line}\n"
                 if direction_line
-                else f"CORE GAME PLAN (keep it unless the change request explicitly asks to change it): {plan_line}\n"
+                else f"Deck's game plan (guides what you add where the request doesn't say): {plan_line}\n"
             )
-            + f"Deck concept (a hard requirement{', as updated by this request' if direction_line else ''}): "
+            + f"Deck concept{' (as updated by this request)' if direction_line else ''}: "
             f"{user_prompt or '(none)'}\n"
             f"{avoid_line}"
             f"{locked_line}"
             f"{cut_line}"
-            f"{requested_line}"
-            f"{budget_instructions(budget, current_total)}"
-            f"User change request: {change_request}\n"
-            f"{direction_line}\n"
+            f"{budget_instructions(budget, current_total)}\n"
+            f"{feedback_block}"
             "How to revise:\n"
-            "- Apply the change request IN SERVICE OF the core game plan. Every card you add "
-            "must support that plan or do a job the request asks for in a way that fits it.\n"
-            "- For generic requests (\"more removal\", \"lower the curve\", \"more draw\"), choose "
-            "cards that do the job AND fit the theme where possible, and cut the least "
-            "on-plan cards first. Never swap theme pieces or synergy cards for generic staples "
-            "unless the request asks for that.\n"
-            "- Change only what the request needs; keep everything else.\n"
+            "- The change request comes first. Do all of it, fully. If it asks to cut or replace "
+            "cards, cut them - even theme pieces or popular cards. If it asks for more of "
+            "something, add enough that the difference is noticeable (usually 3-8 swaps per ask).\n"
+            "- Requests about quality or cohesion (\"make it more cohesive\", \"this feels weak\", "
+            "\"tighten it up\", \"improve the deck\") mean: find the weakest, least on-plan cards - "
+            "off-theme goodstuff, cards that don't work with the commander or the plan, clunky or "
+            "outclassed cards - and replace them with cards that fit. That is usually 8-15 swaps.\n"
+            "- Use the game plan to decide WHAT to add where the request doesn't say: prefer cards "
+            "that do the requested job AND fit the plan. When the request doesn't say what to "
+            "cut, cut the least on-plan, weakest cards first.\n"
             "- Never add cards for a theme neither the concept nor this request asked for (other "
             "tribes, counters, tokens...) just because the commander is popular with it.\n"
-            "- Never add a card the deck already has, and never re-add a card from the NEVER "
-            "ADD list.\n"
+            "- Never add a card the deck already has (except more copies of a card that allows "
+            "any number), and never re-add a card from the NEVER ADD list.\n"
             "- Every card in a substitution's \"removed\" list MUST be copied exactly from the "
             "current decklist below - never remove a card the deck doesn't have. Each swap "
             "removes as many cards as it adds, so the deck stays the same size. List EVERY "
             "change as a swap - the server applies exactly your swaps and nothing else.\n"
+            "- Return at least one swap. Return none only if the deck already does everything "
+            "the request asks - then say why in \"notes\".\n"
             f"{plan_rule}\n"
             f"{candidates_block}"
             f"Here is a current list of banned cards. DO NOT include any of these cards at all:\n{json.dumps(list(banned_list or []))}\n\n"
             f"{gc_block}"
             "CURRENT DECKLIST - the ONLY cards that can appear in \"removed\" lists (compact "
             f"JSON):\n{json.dumps(compact_previous_decklist)}\n\n"
-            f"Apply the change request as a list of swaps, keeping the deck coherent and "
-            f"legal. For every swap, include "
-            f"a substitution entry listing the removed card(s), the added card(s), and "
-            f"a concise explanation of why the substitution helps. Treat Universes Beyond "
-            f"cards and alternate printed or reskinned names as valid whenever Scryfall "
-            f"resolves them to Commander-legal cards. Prefer official Scryfall card names "
-            f"in the final JSON when possible.\n\n"
             f"{_DECK_SCHEMA_INSTRUCTIONS}\n"
             "Also include in the JSON object:\n"
             '  "plan": {"changed": <true only if the change request explicitly changed the game '
@@ -694,8 +734,12 @@ class LLMService:
         )
         return await self._generate_json(prompt)
 
-    async def _generate_json(self, prompt: str) -> Optional[dict[str, Any]]:
-        """Send a prompt to the configured provider and parse the JSON-mode response."""
+    async def _generate_json(self, prompt: str, research: bool = False) -> Optional[dict[str, Any]]:
+        """Send a prompt to the configured provider and parse the JSON-mode response.
+
+        With ``research`` the provider may search the web first (no strict JSON mode);
+        a provider without web search answers from its own knowledge instead.
+        """
         provider = self._provider
         self.last_failure_reason = None
         if provider is None:
@@ -733,7 +777,10 @@ class LLMService:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                text = await provider.generate_json_text(prompt)
+                generate = (
+                    getattr(provider, "generate_research_text", None) if research else None
+                ) or provider.generate_json_text
+                text = await generate(prompt)
                 break
             except LLMEmptyResponseError as exc:
                 logger.error("%s returned empty text. %s", provider.label, exc)

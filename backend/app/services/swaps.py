@@ -6,14 +6,109 @@ cards that failed validation.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any, Iterable, Optional
 
 from ..models.schemas import DeckSubstitution, MagicCard
 from .budget import cheaper_alternative, deck_total, price_of
-from .card_pool import _to_deck_card, BASIC_NAMES as _BASIC_NAMES, price_text
+from .card_pool import _to_deck_card, BASIC_NAMES as _BASIC_NAMES, oracle_text, price_text
 from .land_base import _land_count, _MIN_LANDS
 from .decklist import _card_counts, _to_card
+
+
+_MULTI_COPY_RE = re.compile(r"a deck can have (?:any number of|up to \w+) cards named", re.I)
+
+
+def _multi_copy_names(card_data: dict[str, dict[str, Any]]) -> set[str]:
+    """Lower-cased names of cards whose rules text allows more than one copy."""
+    return {
+        key
+        for key, data in card_data.items()
+        if isinstance(data, dict) and _MULTI_COPY_RE.search(oracle_text(data))
+    }
+
+
+def _name_key(name: str) -> str:
+    text = name.lower().replace("\u2019", "'").replace("\u2018", "'")
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def _as_card_entries(cards: Any) -> list[Any]:
+    """Swap card lists as dicts; models sometimes send bare names."""
+    if not isinstance(cards, list):
+        return []
+    return [{"name": card, "count": 1} if isinstance(card, str) else card for card in cards]
+
+
+def _resolve_removed_names(
+    llm_result: dict[str, Any], previous_payload: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Point each swap's "removed" cards at the deck's own spelling of the name.
+
+    Models write "Delver of Secrets" for "Delver of Secrets // Insectile Aberration",
+    change capitalisation or swap curly and straight apostrophes. An unmatched removal
+    made the swap uneven, so its addition was silently dropped.
+    """
+    index: dict[str, str] = {}
+    for entry in previous_payload:
+        name = str(entry.get("name") or "").strip()
+        if name:
+            index.setdefault(_name_key(name), name)
+            index.setdefault(_name_key(name.split(" // ")[0]), name)
+    subs: list[Any] = []
+    for sub in llm_result.get("substitutions") or []:
+        if not isinstance(sub, dict):
+            continue
+        removed = []
+        for card in _as_card_entries(sub.get("removed")):
+            if isinstance(card, dict):
+                name = str(card.get("name") or "").strip()
+                match = index.get(_name_key(name)) or index.get(_name_key(name.split(" // ")[0]))
+                if match and match != name:
+                    card = {**card, "name": match}
+            removed.append(card)
+        subs.append({**sub, "removed": removed, "added": _as_card_entries(sub.get("added"))})
+    return {**llm_result, "substitutions": subs}
+
+
+def _changed_card_count(llm_result: dict[str, Any], previous_payload: list[dict[str, Any]]) -> int:
+    """How many cards a revision's list adds (each swap adds at least one)."""
+    before = _card_counts(previous_payload)
+    after = _card_counts(e for e in llm_result.get("decklist") or [] if isinstance(e, dict))
+    return sum(max(0, after[key] - before[key]) for key in after)
+
+
+def _revision_feedback(
+    original: Optional[dict[str, Any]],
+    applied: dict[str, Any],
+    previous_payload: list[dict[str, Any]],
+    wanted: int = 1,
+) -> str:
+    """Why a revision changed (almost) nothing, in words the model can act on."""
+    lines: list[str] = []
+    subs = [s for s in (original or {}).get("substitutions") or [] if isinstance(s, dict)]
+    if not subs:
+        lines.append("- You returned no swaps.")
+    deck = {_name_key(str(e.get("name") or "")) for e in previous_payload}
+    deck |= {_name_key(str(e.get("name") or "").split(" // ")[0]) for e in previous_payload}
+    missing = [
+        str(card.get("name"))
+        for sub in subs
+        for card in _as_card_entries(sub.get("removed"))
+        if isinstance(card, dict) and _name_key(str(card.get("name") or "")) not in deck
+    ]
+    if missing:
+        lines.append(
+            "- These \"removed\" cards are not in the current decklist, so those swaps could not "
+            f"happen: {', '.join(dict.fromkeys(missing))}."
+        )
+    before = set(str(n) for n in (original or {}).get("notes") or [])
+    lines.extend(f"- {note}" for note in applied.get("notes") or [] if str(note) not in before)
+    made = _changed_card_count(applied, previous_payload)
+    if made < wanted:
+        lines.append(f"- Only {made} card(s) changed; this request needs about {wanted} or more.")
+    return "\n".join(dict.fromkeys(lines))
 
 
 def _revert_land_cutting_swaps(
@@ -105,8 +200,12 @@ def _apply_listed_swaps(
     llm_result: dict[str, Any],
     previous_payload: list[dict[str, Any]],
     deck_size: Optional[int] = None,
+    multi_copy: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Make the revised decklist match the swaps the LLM listed.
+
+    ``multi_copy`` names cards that allow more than one copy (Hare Apparent...); adding
+    more of them is allowed even when the deck already has some.
 
     LLMs often describe a swap ("X -> Y") but forget to take X out of (or put Y into)
     the decklist they return, so the UI showed replacements that never happened. Each
@@ -129,6 +228,7 @@ def _apply_listed_swaps(
     # removed cards back instead of the deck coming up short.
     seen_added: set[str] = set()
     duplicates: list[str] = []
+    multi = {name.strip().lower() for name in multi_copy}
     for sub in subs:
         kept_added = []
         for card in sub.get("added") or []:
@@ -136,7 +236,7 @@ def _apply_listed_swaps(
                 continue
             name = str(card.get("name") or "").strip()
             key = name.lower()
-            if name not in _BASIC_NAMES and (key in seen_added or previous[key] > 0):
+            if name not in _BASIC_NAMES and key not in multi and (key in seen_added or previous[key] > 0):
                 duplicates.append(name)
                 continue
             seen_added.add(key)

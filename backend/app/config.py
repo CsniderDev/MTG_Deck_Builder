@@ -27,6 +27,11 @@ class Settings(BaseSettings):
 
     http_timeout_seconds: float = 20.0
 
+    # Let the LLM search the web (Gemini: Google Search grounding; OpenAI: the
+    # web_search tool) for cards that fit a build's concept. Costs one extra LLM call
+    # per concept build and per revision that changes the theme.
+    llm_web_research: bool = True
+
     # --- Abuse / cost protection -------------------------------------------------
     # Requests per IP allowed per day on the LLM-triggering build/revamp endpoints.
     daily_ip_limit: int = 50

@@ -12,8 +12,10 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
+
+import httpx
 
 from ..config import get_settings
 from ..constants import gamechanger_limit, GAMECHANGERS
@@ -49,8 +51,15 @@ from .card_pool import (
     prefetch_base_searches,
     price_text,
     render_pool,
-    render_theme_candidates,
+    render_revision_candidates,
     sanitize_theme_queries,
+)
+from .concept_sources import (
+    MAX_EDHREC_THEMES,
+    match_edhrec_themes,
+    merge_groups,
+    research_entries,
+    theme_names,
 )
 from .edhrec import EDHRecClient, EDHRecError
 from .llm import LLMService
@@ -96,15 +105,22 @@ from .revision_rules import (
 )
 from .swaps import (
     _apply_listed_swaps,
+    _changed_card_count,
     _drop_invalid_revamp_cards,
+    _multi_copy_names,
     _reconcile_substitutions,
     _record_budget_swaps,
     _revert_costly_swaps,
+    _resolve_removed_names,
     _revert_land_cutting_swaps,
+    _revision_feedback,
     _swaps_from_decklist_diff,
 )
 
 logger = logging.getLogger(__name__)
+
+# Errors that mean "EDHREC data unavailable" rather than a broken request.
+_EDHREC_ERRORS = (EDHRecError, httpx.HTTPError, ValueError)
 
 
 class DeckBuilderError(RuntimeError):
@@ -151,6 +167,11 @@ class _RevisionContext:
     prior_cut: list[str]
     cut_block: set[str]
     requested_cuts: list[str]
+    recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    theme_recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    tag_recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    researched: list[dict[str, str]] = field(default_factory=list)
+    edhrec_themes: list[str] = field(default_factory=list)
     theme_pool: Optional[CardPool] = None
 
     @property
@@ -257,9 +278,11 @@ class DeckBuilder:
                 "or clear the deck concept to use a heuristic build instead."
             )
 
-        # Step 1 (LLM): plan the strategy, role counts and theme searches. Runs
-        # alongside the EDHREC fetch since neither depends on the other.
+        # Step 1 (LLM): plan the strategy, role counts, theme searches and matching
+        # EDHREC themes, while web research looks for cards for the concept.
         plan: dict[str, Any] = {}
+        recommendations, edhrec_themes = await self._fetch_edhrec(commander_card["name"])
+        research: list[dict[str, str]] = []
         if has_prompt:
             logger.info(
                 "Build request: commander=%s bracket=%s prompt_chars=%d",
@@ -267,7 +290,7 @@ class DeckBuilder:
                 request.bracket,
                 len(request.prompt or ""),
             )
-            plan_result, recommendations, _ = await asyncio.gather(
+            plan_result, research, _ = await asyncio.gather(
                 self._llm.plan_deck(
                     commander=command_zone,
                     bracket=request.bracket,
@@ -275,15 +298,14 @@ class DeckBuilder:
                     user_prompt=request.prompt,
                     gamechanger_limit=limit,
                     budget=budget,
+                    edhrec_themes=edhrec_themes,
                 ),
-                self._fetch_recommendations(commander_card["name"]),
+                self._research(command_zone, request.prompt),
                 prefetch_base_searches(self._scryfall, command_cards),
             )
             if plan_result is None:
                 raise DeckBuilderError(self._llm_failure_message("deck plan"))
             plan = plan_result
-        else:
-            recommendations = await self._fetch_recommendations(commander_card["name"])
         targets = clamp_targets(plan.get("targets"), deck_size)
         theme_queries = sanitize_theme_queries(plan_theme_queries(plan))
         if has_prompt and not theme_queries:
@@ -295,6 +317,13 @@ class DeckBuilder:
         avoid_queries = [
             q for q in sanitize_theme_queries(plan.get("avoid_queries"))[:3] if q not in theme_queries
         ] if has_prompt else []
+        # EDHREC's pages for the concept's theme ("energy", "hare-apparent"...).
+        theme_slugs = (
+            match_edhrec_themes(request.prompt, edhrec_themes, plan.get("edhrec_themes") or [])
+            if has_prompt
+            else []
+        )
+        theme_recs, tag_recs = await self._fetch_theme_pages(commander_card["name"], theme_slugs)
 
         # Step 2: a numbered pool of real, legal, on-color candidates.
         pool = await build_card_pool(
@@ -308,7 +337,11 @@ class DeckBuilder:
             max_card_price=card_price_cap(budget),
             avoid_queries=avoid_queries,
             bracket=request.bracket,
+            theme_recommendations=theme_recs,
+            tag_recommendations=tag_recs,
+            researched=research,
         )
+        researched_names = [c.name for c in pool.cards if "researched" in c.tags]
 
         # Step 3 (LLM): pick from the pool by number.
         notes: list[str] = []
@@ -340,6 +373,16 @@ class DeckBuilder:
             if avoid_queries:
                 notes.append(
                     f"Kept off-concept themes out of the candidates: {'; '.join(avoid_queries)}."
+                )
+            if theme_recs:
+                notes.append(
+                    "Used EDHREC's decks of this commander built around: "
+                    f"{', '.join(theme_names(edhrec_themes, theme_slugs))}."
+                )
+            if research:
+                notes.append(
+                    f"Web research suggested {len(research)} card(s) for the concept; "
+                    f"{len(researched_names)} were legal for this deck and joined the candidates."
                 )
             source = "llm"
         else:
@@ -381,6 +424,8 @@ class DeckBuilder:
                     theme_queries=theme_queries,
                     budget=budget,
                     avoid_queries=avoid_queries,
+                    edhrec_themes=theme_slugs,
+                    research_cards=researched_names[:60],
                 )
                 if has_prompt
                 else None
@@ -447,14 +492,16 @@ class DeckBuilder:
 
         ctx = await self._revision_context(request)
         theme_candidates = ""
-        if ctx.pool_queries or ctx.budget is not None:
-            theme_candidates = render_theme_candidates(
+        if self._llm.enabled:
+            # Theme cards, fresh finds, EDHREC staples and role cards, so any kind of
+            # request ("more removal", "more cohesive") has real cards to choose from.
+            theme_candidates = render_revision_candidates(
                 await self._revision_pool(ctx),
                 {card.name for card in request.previous_decklist} | ctx.cut_block,
                 include_prices=ctx.budget is not None,
             )
 
-        llm_result = await self._llm.revamp_deck(
+        revamp_args = dict(
             commander=ctx.command_zone,
             bracket=request.bracket,
             bracket_description=ctx.bracket_description,
@@ -474,6 +521,7 @@ class DeckBuilder:
             requested_cuts=ctx.requested_cuts,
             direction=ctx.direction,
         )
+        llm_result = await self._llm.revamp_deck(**revamp_args)
         prefetched_cards: dict[str, dict[str, Any]] = {}
         if llm_result is None:
             reason = getattr(self._llm, "last_failure_reason", None)
@@ -492,7 +540,9 @@ class DeckBuilder:
             explanation = "LLM failed to revamp the deck. The previous decklist was preserved unchanged."
             source = "heuristic"
         else:
-            llm_result, prefetched_cards = await self._apply_revision_swaps(ctx, llm_result)
+            llm_result, prefetched_cards = await self._apply_revision_with_retry(
+                ctx, llm_result, revamp_args
+            )
             decklist, explanation, notes, substitutions = self._materialize(
                 llm_result,
                 ctx.command_zone,
@@ -541,8 +591,51 @@ class DeckBuilder:
                 _next_cut_cards(ctx.prior_cut, substitutions, ctx.requested_cuts, final_keys),
             ),
         )
+        if response.plan is not None:
+            research_names = (
+                [c.name for c in ctx.theme_pool.cards if "researched" in c.tags]
+                if ctx.theme_pool is not None
+                else [entry["name"] for entry in ctx.researched]
+            )
+            response.plan = response.plan.model_copy(
+                update={"edhrec_themes": ctx.edhrec_themes, "research_cards": research_names[:60]}
+            )
         self._cache_set(cache_key, response)
         return response
+
+    async def _apply_revision_with_retry(
+        self,
+        ctx: _RevisionContext,
+        llm_result: dict[str, Any],
+        revamp_args: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Apply the model's swaps; if they changed (almost) nothing, ask once more.
+
+        Swaps vanish when they remove cards the deck doesn't have, add illegal or
+        duplicate cards, or the model simply returns none. The retry tells the model
+        exactly what went wrong, instead of handing the user an unchanged deck.
+        """
+        applied, prefetched_cards = await self._apply_revision_swaps(ctx, llm_result)
+        if not ctx.change_request.strip():
+            return applied, prefetched_cards
+        swap_target = int((ctx.direction or {}).get("swap_target") or 0)
+        wanted = max(1, swap_target // 3)
+        made = _changed_card_count(applied, ctx.previous_payload)
+        if made >= wanted:
+            return applied, prefetched_cards
+        feedback = _revision_feedback(llm_result, applied, ctx.previous_payload, wanted)
+        logger.info("Revision made %d change(s) (wanted %d); retrying with feedback", made, wanted)
+        retry = await self._llm.revamp_deck(**revamp_args, feedback=feedback)
+        if retry is None:
+            return applied, prefetched_cards
+        retried, retry_cards = await self._apply_revision_swaps(ctx, retry)
+        if _changed_card_count(retried, ctx.previous_payload) <= made:
+            return applied, prefetched_cards
+        retried["notes"] = list(retried.get("notes") or []) + [
+            "The first attempt barely changed the deck, so the request was retried with the "
+            "problems it ran into."
+        ]
+        return retried, retry_cards
 
     async def _revision_context(self, request: RevampDeckRequest) -> _RevisionContext:
         """Work out everything a revision needs before the LLM is asked for swaps."""
@@ -595,6 +688,22 @@ class DeckBuilder:
             avoid_queries = [q for q in direction["avoid_queries"] if q not in pool_queries]
             plan_strategy = direction["strategy"]
             concept = direction["concept"]
+        # EDHREC's pages for the deck's themes, and web-researched cards: the plan's own,
+        # or fresh ones when this request changes the theme.
+        recommendations, edhrec_themes = await self._fetch_edhrec(commander_card["name"])
+        theme_slugs = list(prior_plan.edhrec_themes) if prior_plan else []
+        researched = [{"name": name, "why": ""} for name in (prior_plan.research_cards if prior_plan else [])]
+        if direction is not None:
+            found = match_edhrec_themes(concept, edhrec_themes)
+            fresh = await self._research(command_zone, concept, plan_strategy)
+            if direction["change"] == "new_plan":
+                theme_slugs, researched = found, fresh
+            else:
+                theme_slugs = list(dict.fromkeys(found + theme_slugs))[:MAX_EDHREC_THEMES]
+                researched = fresh + researched
+        elif not theme_slugs:
+            theme_slugs = match_edhrec_themes(concept, edhrec_themes)
+        theme_recs, tag_recs = await self._fetch_theme_pages(commander_card["name"], theme_slugs)
         # The budget is a hard cap that carries across revisions; a change request can set
         # a new one ("get it under $75") or lift it ("ignore the budget").
         budget = parse_budget(request.change_request)
@@ -646,6 +755,11 @@ class DeckBuilder:
             prior_cut=prior_cut,
             cut_block=cut_block,
             requested_cuts=requested_cuts,
+            recommendations=recommendations,
+            theme_recommendations=theme_recs,
+            tag_recommendations=tag_recs,
+            researched=researched,
+            edhrec_themes=theme_slugs,
         )
 
     async def _revision_pool(self, ctx: _RevisionContext) -> CardPool:
@@ -656,7 +770,7 @@ class DeckBuilder:
             ctx.theme_pool = await build_card_pool(
                 self._scryfall,
                 ctx.command_cards,
-                {},
+                ctx.recommendations,
                 ctx.pool_queries,
                 ctx.banned_list,
                 ctx.gamechangers,
@@ -664,6 +778,9 @@ class DeckBuilder:
                 max_card_price=card_price_cap(ctx.budget),
                 avoid_queries=ctx.avoid_queries,
                 bracket=ctx.request.bracket,
+                theme_recommendations=ctx.theme_recommendations,
+                tag_recommendations=ctx.tag_recommendations,
+                researched=ctx.researched,
             )
         return ctx.theme_pool
 
@@ -683,6 +800,7 @@ class DeckBuilder:
                 **llm_result,
                 "substitutions": _swaps_from_decklist_diff(previous_payload, llm_result["decklist"]),
             }
+        llm_result = _resolve_removed_names(llm_result, previous_payload)
         llm_result = {**llm_result, "decklist": [dict(card) for card in previous_payload]}
         if ctx.locked:
             llm_result = _protect_locked_cards(llm_result, ctx.locked)
@@ -715,7 +833,9 @@ class DeckBuilder:
                 prefetched_cards,
                 card_price_cap(ctx.budget),
             )
-        llm_result = _apply_listed_swaps(llm_result, previous_payload, ctx.deck_size)
+        llm_result = _apply_listed_swaps(
+            llm_result, previous_payload, ctx.deck_size, multi_copy=_multi_copy_names(prefetched_cards)
+        )
         return llm_result, prefetched_cards
 
     async def _finish_revision(
@@ -991,14 +1111,52 @@ class DeckBuilder:
             "color_identity": ordered_colors,
         }
 
-    async def _fetch_recommendations(self, commander_name: str) -> dict[str, list[dict[str, Any]]]:
-        """Fetch EDHREC category recommendations for a commander."""
+    async def _fetch_edhrec(
+        self, commander_name: str
+    ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+        """The commander's EDHREC card groups and themes (empty when EDHREC is unavailable)."""
         try:
             page = await self._edhrec.commander_page(commander_name)
-        except EDHRecError as exc:
+        except _EDHREC_ERRORS as exc:
             logger.warning("EDHREC fetch failed for %s: %s", commander_name, exc)
-            return {}
-        return self._edhrec.extract_recommendations(page)
+            return {}, []
+        return self._edhrec.extract_recommendations(page), EDHRecClient.extract_themes(page)
+
+    async def _fetch_recommendations(self, commander_name: str) -> dict[str, list[dict[str, Any]]]:
+        """Fetch EDHREC category recommendations for a commander."""
+        recommendations, _ = await self._fetch_edhrec(commander_name)
+        return recommendations
+
+    async def _fetch_theme_pages(
+        self, commander_name: str, slugs: list[str]
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+        """Card groups from the commander's theme pages and the themes' cross-commander pages."""
+        if not slugs:
+            return {}, {}
+
+        async def fetch(coro) -> dict[str, list[dict[str, Any]]]:
+            try:
+                return EDHRecClient.extract_recommendations(await coro)
+            except _EDHREC_ERRORS as exc:
+                logger.warning("EDHREC theme page fetch failed: %s", exc)
+                return {}
+
+        pages = await asyncio.gather(
+            *(fetch(self._edhrec.commander_theme_page(commander_name, slug)) for slug in slugs),
+            *(fetch(self._edhrec.tag_page(slug)) for slug in slugs),
+        )
+        return merge_groups(pages[: len(slugs)]), merge_groups(pages[len(slugs):])
+
+    async def _research(
+        self, command_zone: dict[str, Any], concept: str, strategy: str = ""
+    ) -> list[dict[str, str]]:
+        """Cards the LLM found on the web for a concept (names unchecked; the pool checks them)."""
+        if not self._llm.enabled or not (concept or "").strip():
+            return []
+        raw = await self._llm.research_cards(commander=command_zone, concept=concept, strategy=strategy)
+        entries = research_entries(raw)
+        logger.info("Web research returned %d card name(s)", len(entries))
+        return entries
 
     @staticmethod
     def _materialize(
@@ -1099,6 +1257,8 @@ def _exploration_note(pool: CardPool, decklist: list[MagicCard]) -> list[str]:
         parts.append(describe(new_cards, "recent release(s)"))
     if gems := listing("gem"):
         parts.append(describe(gems, "lesser-played theme card(s)"))
+    if researched := listing("researched"):
+        parts.append(describe(researched, "card(s) found by web research"))
     return [f"Beyond the usual staples: {'; '.join(parts)}."] if parts else []
 
 

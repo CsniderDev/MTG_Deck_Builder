@@ -6,6 +6,10 @@ candidates from several sources:
 
 * EDHREC's commander page - what people actually play with this commander, plus
   "hidden gems" (high synergy, low play rate).
+* EDHREC's pages for the concept's theme: the commander's theme page (e.g. Kenrith
+  decks built around energy) and the theme's page across all commanders, whose cards
+  this commander's players don't run yet are tagged gems.
+* Cards the LLM found by searching the web for the concept (tagged ``researched``).
 * Scryfall role searches (ramp, card draw, removal, board wipes, mana lands) within the
   deck's color identity, across every legal printing.
 * Scryfall theme searches the LLM writes from the user's concept (e.g. ``o:proliferate``),
@@ -27,6 +31,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Iterable, Optional
+
+import httpx
 
 from ..constants import (
     FAST_MANA_GAMECHANGERS,
@@ -101,8 +107,21 @@ ROLE_LABELS = [
     ("synergy", "Synergy"),
 ]
 FILL_ROLES = ("ramp", "draw", "removal", "wipe")
-# Up to this many of the model's own [new]/[gem] picks survive trimming.
-EXPLORE_KEEP = 6
+# Up to this many of the model's own [new]/[gem]/[researched] picks survive trimming.
+EXPLORE_KEEP = 12
+EXPLORE_TAGS = frozenset({"new", "gem", "researched"})
+# Cards taken from each list of a theme's cross-commander EDHREC page.
+TAG_PAGE_PER_LIST = 25
+# Most copies of an "any number" card a build will run.
+MAX_COPIES = 30
+
+_ANY_NUMBER_RE = re.compile(r"a deck can have any number of cards named", re.I)
+_UP_TO_RE = re.compile(r"a deck can have up to (\w+) cards named", re.I)
+_NUMBER_WORDS = {
+    "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "twenty": 20,
+}
 
 DEFAULT_TARGETS = {"lands": 36, "ramp": 10, "draw": 10, "removal": 8, "wipe": 3}
 
@@ -120,8 +139,11 @@ class PoolCard:
     id: int
     data: dict[str, Any]
     roles: set[str] = field(default_factory=set)
-    tags: set[str] = field(default_factory=set)  # "new", "gem", "edhrec", "game changer"
+    tags: set[str] = field(default_factory=set)  # "new", "gem", "edhrec", "researched", ...
     num_decks: int = 0  # commander-specific EDHREC play count, when known
+    inclusion: float = 0.0  # share of this commander's EDHREC decks running the card
+    theme_inclusion: float = 0.0  # share of the commander's decks of the concept's theme
+    note: str = ""  # why web research suggested the card
 
     @property
     def name(self) -> str:
@@ -154,16 +176,35 @@ class PoolCard:
         return takes_extra_turn(oracle_text(self.data))
 
     @property
+    def max_copies(self) -> int:
+        """How many copies a deck may run: 1, or more for "any number"/"up to N" cards."""
+        text = oracle_text(self.data)
+        if _ANY_NUMBER_RE.search(text):
+            return MAX_COPIES
+        match = _UP_TO_RE.search(text)
+        if match:
+            word = match.group(1).lower()
+            return int(word) if word.isdigit() else _NUMBER_WORDS.get(word, 1)
+        return 1
+
+    @property
     def label(self) -> str:
         for role, label in ROLE_LABELS:
             if role in self.roles:
                 return label
         return "Synergy"
 
-    def score(self) -> tuple[int, int, int]:
-        """Higher is better: commander-specific EDHREC data first, then global rank."""
+    def score(self) -> tuple[int, float, float, int, int]:
+        """Higher is better: EDHREC data for this commander (its theme page first, then
+        its main page), then global popularity."""
         rank = self.data.get("edhrec_rank")
-        return (1 if self.num_decks else 0, self.num_decks, -(rank if rank is not None else 10**7))
+        return (
+            1 if self.num_decks or self.theme_inclusion else 0,
+            round(self.theme_inclusion, 2),
+            round(self.inclusion, 3),
+            self.num_decks,
+            -(rank if rank is not None else 10**7),
+        )
 
 
 class CardPool:
@@ -350,7 +391,7 @@ async def prefetch_base_searches(
     for _, _, query, order, direction, limit in _base_searches(identity, _since(today)):
         try:
             await scryfall.search(query, order=order, direction=direction, limit=limit)
-        except (ScryfallError, AttributeError) as exc:
+        except (ScryfallError, AttributeError, httpx.HTTPError) as exc:
             logger.warning("Card pool prefetch failed (%s): %s", query, exc)
 
 
@@ -366,8 +407,17 @@ async def build_card_pool(
     max_card_price: Optional[float] = None,
     avoid_queries: Iterable[str] = (),
     bracket: Optional[int] = None,
+    theme_recommendations: Optional[dict[str, list[dict[str, Any]]]] = None,
+    tag_recommendations: Optional[dict[str, list[dict[str, Any]]]] = None,
+    researched: Optional[list[dict[str, Any]]] = None,
 ) -> CardPool:
     """Gather and validate candidates from EDHREC and Scryfall searches.
+
+    ``theme_recommendations`` are the commander's EDHREC theme pages for the concept;
+    their cards are theme cards ranked by how many of those decks run them.
+    ``tag_recommendations`` are the theme's cross-commander pages; cards from them that
+    this commander's page doesn't list are tagged gems. ``researched`` entries
+    (``{"name", "why"}``) come from the LLM's web search.
 
     With ``bracket`` set, cards the bracket forbids outright are left out: fast-mana
     Game Changers in brackets 1-3 and mass land denial below bracket 5.
@@ -396,24 +446,38 @@ async def build_card_pool(
         role, tag, query, order, direction, limit = search
         try:
             return search, await scryfall.search(query, order=order, direction=direction, limit=limit)
-        except (ScryfallError, AttributeError) as exc:
+        except (ScryfallError, AttributeError, httpx.HTTPError) as exc:
             logger.warning("Card pool search failed (%s): %s", query, exc)
             return search, []
 
-    edhrec_entries = [
-        (header, entry)
-        for header, entries in (recommendations or {}).items()
-        for entry in entries
-        if entry.get("name")
+    def entries_of(groups, per_list: Optional[int] = None, skip_lands: bool = False):
+        return [
+            (header, entry)
+            for header, entries in (groups or {}).items()
+            if not (skip_lands and "land" in header.lower())
+            for entry in entries[:per_list]
+            if entry.get("name")
+        ]
+
+    edhrec_entries = entries_of(recommendations)
+    theme_entries = entries_of(theme_recommendations)
+    tag_entries = entries_of(tag_recommendations, TAG_PAGE_PER_LIST, skip_lands=True)
+    research_entries = [
+        r for r in (researched or []) if isinstance(r, dict) and str(r.get("name") or "").strip()
     ]
 
     async def edhrec_lookup():
-        names = list(dict.fromkeys(entry["name"] for _, entry in edhrec_entries))
+        names = list(
+            dict.fromkeys(
+                [entry["name"] for _, entry in edhrec_entries + theme_entries + tag_entries]
+                + [str(r["name"]).strip() for r in research_entries]
+            )
+        )
         if not names:
             return []
         try:
             return await scryfall.get_collection(names)
-        except ScryfallError as exc:
+        except (ScryfallError, httpx.HTTPError) as exc:
             logger.warning("Card pool EDHREC lookup failed: %s", exc)
             return []
 
@@ -440,7 +504,8 @@ async def build_card_pool(
         if reason:
             pool.rejected[reason] += 1
             return None
-        if (data.get("name") or "").lower() in off_plan:
+        # Theme cards came from the concept itself, so an avoid search can't veto them.
+        if role != "theme" and (data.get("name") or "").lower() in off_plan:
             pool.rejected["off-plan"] += 1
             return None
         if max_card_price is not None:
@@ -470,9 +535,29 @@ async def build_card_pool(
             card.roles.add("land")
         return card
 
-    # EDHREC first: it is the most commander-relevant source, so its cards get the
-    # lowest numbers and the play counts used for ranking.
-    by_name = {(c.get("name") or "").lower(): c for c in edhrec_cards if isinstance(c, dict)}
+    by_name: dict[str, dict[str, Any]] = {}
+    for c in edhrec_cards:
+        if isinstance(c, dict) and c.get("name"):
+            by_name[c["name"].lower()] = c
+            front = c["name"].split(" // ")[0].lower()
+            by_name.setdefault(front, c)
+
+    def share(entry: dict[str, Any]) -> float:
+        potential = int(entry.get("potential_decks") or 0)
+        return int(entry.get("num_decks") or 0) / potential if potential else 0.0
+
+    # The commander's theme page for the concept first: what players run in exactly
+    # this version of the deck.
+    for header, entry in theme_entries:
+        data = by_name.get(entry["name"].lower())
+        if data is None:
+            continue
+        card = consider(data, "land" if "land" in header.lower() else "theme", "edhrec theme")
+        if card is not None:
+            card.theme_inclusion = max(card.theme_inclusion, share(entry))
+
+    # Then the commander's main page: the most commander-relevant general source, with
+    # the play counts used for ranking.
     for header, entry in edhrec_entries:
         data = by_name.get(entry["name"].lower())
         if data is None:
@@ -482,10 +567,31 @@ async def build_card_pool(
         if card is None:
             continue
         card.num_decks = max(card.num_decks, int(entry.get("num_decks") or 0))
+        card.inclusion = max(card.inclusion, share(entry))
         potential = int(entry.get("potential_decks") or 0)
         synergy = float(entry.get("synergy") or 0)
         if potential and synergy >= 0.25 and card.num_decks / potential < 0.15:
             card.tags.add("gem")
+
+    # The theme across every commander: proven in the theme, and a gem for this
+    # commander when its own page doesn't list the card.
+    for _, entry in tag_entries:
+        data = by_name.get(entry["name"].lower())
+        if data is None:
+            continue
+        card = consider(data, "theme", "edhrec tag")
+        if card is not None and not card.num_decks and not card.theme_inclusion:
+            card.tags.add("gem")
+
+    # Web research last: real cards (checked above) the model found for this concept.
+    for entry in research_entries:
+        data = by_name.get(str(entry["name"]).strip().lower())
+        if data is None:
+            pool.rejected["research: not found"] += 1
+            continue
+        card = consider(data, "theme", "researched")
+        if card is not None and not card.note:
+            card.note = " ".join(str(entry.get("why") or "").split())[:100]
 
     for (role, tag, *_), cards in search_results:
         if role == "avoid":
@@ -501,11 +607,15 @@ async def build_card_pool(
             card.tags.add("gem")
 
     logger.info(
-        "Card pool: %d candidates (%s) from %d searches + %d EDHREC cards; rejected %s",
+        "Card pool: %d candidates (%s) from %d searches + %d EDHREC/research cards "
+        "(%d theme-page, %d tag-page, %d researched); rejected %s",
         len(pool),
         ", ".join(f"{label} {sum(1 for c in pool.cards if c.label == label)}" for _, label in ROLE_LABELS),
         len(searches),
-        len(by_name),
+        len(edhrec_cards),
+        len(theme_entries),
+        len(tag_entries),
+        len(research_entries),
         dict(pool.rejected),
     )
     return pool
@@ -514,7 +624,7 @@ async def build_card_pool(
 def _needs_oracle_text(card: PoolCard) -> bool:
     """Include rules text only for cards the model may not know (saves prompt space)."""
     rank = card.data.get("edhrec_rank")
-    return bool({"new", "gem"} & card.tags) or rank is None or rank > 3000
+    return bool(EXPLORE_TAGS & card.tags) or card.max_copies > 1 or rank is None or rank > 3000
 
 
 def _card_line(card: PoolCard, include_prices: bool = False, numbered: bool = True) -> str:
@@ -522,9 +632,15 @@ def _card_line(card: PoolCard, include_prices: bool = False, numbered: bool = Tr
     cost = card.data.get("mana_cost") or ""
     if not cost and card.data.get("card_faces"):
         cost = (card.data["card_faces"][0] or {}).get("mana_cost") or ""
-    tags = sorted(card.tags - {"edhrec"})
+    tags = sorted(card.tags - {"edhrec", "edhrec theme", "edhrec tag"})
     if "theme" in card.roles and card.label != "Theme":
         tags.append("on-theme")  # matched a concept search but is listed under its role
+    if card.theme_inclusion >= 0.01:
+        tags.append(f"theme {card.theme_inclusion:.0%}")
+    if card.inclusion >= 0.01:
+        tags.append(f"edh {card.inclusion:.0%}")
+    if card.max_copies > 1:
+        tags.append("any number" if card.max_copies >= MAX_COPIES else f"up to {card.max_copies}")
     extra = f" [{', '.join(tags)}]" if tags else ""
     price = ""
     if include_prices:
@@ -540,13 +656,23 @@ def _card_line(card: PoolCard, include_prices: bool = False, numbered: bool = Tr
             )
         if text:
             line += f" :: {text[:160]}"
+    if card.note:
+        line += f" (found for this concept: {card.note})"
     return line
 
 
 _SECTION_NOTES = {
     "Theme": " (found by the concept searches - the deck's identity comes from here)",
-    "Synergy": " (popular with this commander in general - use only what serves the concept)",
+    "Synergy": " (what players run with this commander - proven; use what serves the concept)",
 }
+
+
+# Most cards shown per pool section (best-ranked first); new, gem and researched cards
+# are shown on top of the cap so the exploration picks never get cut. Cards past the cap
+# can still fill gaps during assembly.
+_SECTION_CAPS = {"Land": 40, "Theme": 120, "Synergy": 60}
+_ROLE_SECTION_CAP = 30
+_EXPLORE_EXTRA = 40
 
 
 def render_pool(pool: CardPool, include_prices: bool = False) -> str:
@@ -557,6 +683,9 @@ def render_pool(pool: CardPool, include_prices: bool = False) -> str:
     lines: list[str] = []
     for _, label in ROLE_LABELS:
         cards = sorted(groups.get(label, []), key=lambda c: c.score(), reverse=True)
+        cap = _SECTION_CAPS.get(label, _ROLE_SECTION_CAP)
+        extra = [c for c in cards[cap:] if EXPLORE_TAGS & c.tags][:_EXPLORE_EXTRA]
+        cards = cards[:cap] + extra
         if not cards:
             continue
         lines.append(f"## {label}{_SECTION_NOTES.get(label, '')}")
@@ -564,17 +693,51 @@ def render_pool(pool: CardPool, include_prices: bool = False) -> str:
     return "\n".join(lines)
 
 
-def render_theme_candidates(
-    pool: CardPool, exclude: set[str], limit: int = 60, include_prices: bool = False
-) -> str:
-    """On-theme cards for a revision prompt (by name), skipping cards already in the deck.
+_REVISION_SECTIONS = (
+    ("theme", "On-theme", 35),
+    ("explore", "New releases, gems and web-researched finds", 15),
+    ("synergy", "Proven with this commander (EDHREC)", 20),
+    ("ramp", "Ramp", 8),
+    ("draw", "Card draw", 8),
+    ("removal", "Removal / interaction", 8),
+    ("wipe", "Board wipes", 4),
+    ("land", "Lands", 8),
+)
 
-    New releases and gems are listed first so they aren't crowded out by staples.
+
+def render_revision_candidates(
+    pool: CardPool, exclude: set[str], include_prices: bool = False
+) -> str:
+    """Cards a revision may add, by section, skipping cards already in the deck.
+
+    Theme cards lead, then fresh picks, then what this commander's players run, then the
+    best candidates for each role - so "more removal" has real options too. Within a
+    role, cards that also fit the theme come first.
     """
     excluded = {name.lower() for name in exclude}
-    cards = [c for c in pool.cards if "theme" in c.roles and not c.is_land and c.key not in excluded]
-    cards.sort(key=lambda c: (bool({"new", "gem"} & c.tags), c.score()), reverse=True)
-    return "\n".join(_card_line(card, include_prices, numbered=False) for card in cards[:limit])
+    available = [c for c in pool.cards if c.key not in excluded]
+    shown: set[str] = set()
+    lines: list[str] = []
+    for key, title, limit in _REVISION_SECTIONS:
+        if key == "explore":
+            cards = [c for c in available if EXPLORE_TAGS & c.tags and not c.is_land]
+            cards.sort(key=lambda c: ("theme" in c.roles, c.score()), reverse=True)
+        elif key == "theme":
+            cards = [c for c in available if "theme" in c.roles and not c.is_land]
+            cards.sort(key=lambda c: c.score(), reverse=True)
+        elif key == "synergy":
+            cards = [c for c in available if "edhrec" in c.tags and not c.is_land and c.label == "Synergy"]
+            cards.sort(key=lambda c: c.score(), reverse=True)
+        else:
+            cards = [c for c in available if key in c.roles and (key == "land") == c.is_land]
+            cards.sort(key=lambda c: ("theme" in c.roles, c.score()), reverse=True)
+        picked = [c for c in cards if c.key not in shown][:limit]
+        if not picked:
+            continue
+        shown.update(c.key for c in picked)
+        lines.append(f"## {title}")
+        lines.extend(_card_line(c, include_prices, numbered=False) for c in picked)
+    return "\n".join(lines)
 
 
 def clamp_targets(raw: Any, deck_size: int) -> dict[str, int]:
@@ -686,9 +849,20 @@ def assemble_deck(
         chosen.append(card)
         return True
 
-    picks = flatten_picks(picks, targets)
-    unknown = [p for p in picks if pool.get(p) is None]
-    for ref in picks:
+    picks = [_parse_pick(p) for p in flatten_picks(picks, targets)]
+    unknown = [ref for ref, _ in picks if pool.get(ref) is None]
+    # Copies of "any number" cards (Hare Apparent...) use up nonland slots.
+    copies: dict[str, int] = {}
+    for ref, count in picks:
+        card = pool.get(ref)
+        if card is not None and count > 1 and card.max_copies > 1:
+            copies[card.key] = max(copies.get(card.key, 1), min(count, card.max_copies))
+    room = max(0, nonland_target - sum(targets.get(r, 0) for r in FILL_ROLES) - 5)
+    while sum(n - 1 for n in copies.values()) > room:
+        biggest = max(copies, key=copies.get)
+        copies[biggest] -= 1
+    nonland_target -= sum(n - 1 for n in copies.values())
+    for ref, _ in picks:
         card = pool.get(ref)
         if card is not None:
             take(card, picked=True)
@@ -703,6 +877,8 @@ def assemble_deck(
         nonlands = [c for c in nonlands if c.key in kept]
         for card in cut:
             seen.discard(card.key)
+            # A cut multi-copy card gives its extra slots back.
+            nonland_target += copies.pop(card.key, 1) - 1
         notes.append(
             f"Picked {len(nonlands) + len(cut)} nonland cards for {nonland_target} slots; kept the "
             f"role cards and top theme picks, dropped: {', '.join(c.name for c in cut[:8])}"
@@ -763,8 +939,35 @@ def assemble_deck(
         )
 
     deck = [_to_deck_card(card) for card in nonlands + lands]
+    for deck_card in deck:
+        deck_card.count = copies.get(deck_card.name.lower(), 1)
+    if copies:
+        notes.append(
+            "Running multiple copies: "
+            + ", ".join(f"{n} {card.name}" for card in nonlands if (n := copies.get(card.key, 1)) > 1)
+            + "."
+        )
     deck.extend(_even_basics(colors, basics_needed))
     return deck
+
+
+_PICK_COUNT_RE = re.compile(r"^\s*#?(\d+)\s*[x\u00d7*]\s*(\d+)\s*$", re.I)
+
+
+def _parse_pick(ref: Any) -> tuple[Any, int]:
+    """A pick and its copy count: 12, "#12", "12x8" or {"card": 12, "count": 8}."""
+    if isinstance(ref, dict):
+        card = next((ref[k] for k in ("card", "id", "number", "pick", "name") if k in ref), None)
+        try:
+            count = int(ref.get("count") or ref.get("copies") or 1)
+        except (TypeError, ValueError):
+            count = 1
+        return card, max(1, count)
+    if isinstance(ref, str):
+        match = _PICK_COUNT_RE.match(ref)
+        if match:
+            return int(match.group(1)), max(1, int(match.group(2)))
+    return ref, 1
 
 
 def _keep_with_roles(picks: list[PoolCard], targets: dict[str, int], slots: int) -> set[str]:
@@ -785,7 +988,7 @@ def _keep_with_roles(picks: list[PoolCard], targets: dict[str, int], slots: int)
                 kept.append(card)
                 counts.update(card.roles)
     # The model's own exploration picks (recent releases, deep cuts) come next.
-    explore = [c for c in picks if {"new", "gem"} & c.tags and c not in kept]
+    explore = [c for c in picks if EXPLORE_TAGS & c.tags and c not in kept]
     for card in explore[:EXPLORE_KEEP]:
         if len(kept) >= slots:
             break

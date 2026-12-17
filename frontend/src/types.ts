@@ -38,6 +38,10 @@ export interface DeckPlan {
   cut_cards?: string[];
   /** The deck concept as changed by later revisions (new subtheme or game plan). */
   concept?: string;
+  /** EDHREC theme slugs matching the concept (e.g. "energy"); they seed candidate pools. */
+  edhrec_themes?: string[];
+  /** Real cards web research found for the concept, offered again in revisions. */
+  research_cards?: string[];
 }
 
 export interface DeckSubstitution {

@@ -114,7 +114,10 @@ and none imports `deck_builder`):
 - `decklist.py` — `DECK_SIZE`, `_to_card`, `_normalize_decklist`, `_normalize_substitutions`,
   `_decklist_signature`, `_enforce_gamechanger_limit`.
 - `revision_rules.py` — plan carry-over and theme changes, requested cuts, kept and cut cards.
-- `swaps.py` — applying, reconciling and undoing revision swaps (land-cutting, over-budget, invalid cards).
+- `swaps.py` — applying, reconciling and undoing revision swaps (land-cutting, over-budget, invalid cards),
+  plus the name resolution and feedback used by the revision retry.
+- `concept_sources.py` — matches a concept to the commander's EDHREC themes and cleans up web-research
+  results (no dependencies on the other modules).
 
 `revamp()` runs in stages that share a `_RevisionContext`: `_revision_context` (plan, direction, budget,
 kept/cut cards), the LLM call, `_apply_revision_swaps`, then `_finish_revision` (requested cuts, land floor,
@@ -186,18 +189,42 @@ ask the LLM to redo anything, so it can drift from what the server would produce
 `DeckBuilder.build` no longer lets the LLM write card names from memory:
 
 1. **Plan** (`LLMService.plan_deck`, skipped without a concept): strategy, role targets
-   (lands/ramp/draw/removal/wipe) and 2-4 Scryfall theme queries. Runs concurrently with the
-   EDHREC fetch and `prefetch_base_searches`.
-2. **Pool** (`services/card_pool.py: build_card_pool`): numbered candidates from the EDHREC
-   commander page, Scryfall role searches (`otag:ramp` etc., by EDHREC rank), the plan's theme
-   queries (popular + `new:card` newest-first), and the newest cards in the identity. Every card is
-   checked for Commander legality, identity, the banned list and game-changer status; tags `new`
-   (first printed in the last ~18 months) and `gem` (theme card not on the EDHREC page, rarely played).
-   Theme queries are sanitized (`sanitize_theme_queries`) so they can't widen identity/format.
-3. **Select** (`LLMService.select_cards`): the model returns pool numbers grouped by role.
-4. **Assemble** (`assemble_deck`): exact deck size, role targets protected when the model
-   over-picks, gaps filled from the best-ranked pool cards, game-changer limit enforced, basics
-   added; then `_enforce_land_count` and `_balance_basic_lands` run as before.
+   (lands/ramp/draw/removal/wipe), 2-4 Scryfall theme queries, and `edhrec_themes` - the slugs of
+   the commander's EDHREC themes (from `panels.taglinks`, given in the prompt) that match the concept.
+   The EDHREC commander page is fetched first (the plan needs its themes); the plan then runs
+   concurrently with web research and `prefetch_base_searches`.
+2. **Research** (`LLMService.research_cards`, concept builds only, `LLM_WEB_RESEARCH`): the model
+   searches the web (Gemini: Google Search grounding; OpenAI: Responses API `web_search`) for 25-40
+   cards that make the concept work. Search tools can't run in JSON mode, so the provider's
+   `generate_research_text` returns text and `_extract_json` parses it. Names are only suggestions:
+   the pool checks each on Scryfall (made-up names are dropped).
+3. **Pool** (`services/card_pool.py: build_card_pool`): numbered candidates from
+   - the commander's EDHREC theme pages for the matched themes (`concept_sources.match_edhrec_themes`
+     merges the plan's picks with themes the concept names, e.g. "hare apparents" -> `hare-apparent`;
+     at most 2), tagged `[theme NN%]` = share of those decks running the card;
+   - the EDHREC commander page (`[edh NN%]`);
+   - the themes' cross-commander tag pages (`tags/<slug>`), whose cards this commander's page doesn't
+     list are tagged `gem`;
+   - web-research results (tag `researched`, with the model's reason);
+   - Scryfall role searches (`otag:ramp` etc., by EDHREC rank), the plan's theme queries (popular +
+     `new:card` newest-first), and the newest cards in the identity.
+   Every card is checked for Commander legality, identity, the banned list and game-changer status;
+   tags `new` (first printed in the last ~18 months) and `gem` (theme card not on the EDHREC page,
+   rarely played). Ranking (`PoolCard.score`) is theme-page inclusion, then commander-page inclusion,
+   then global EDHREC rank. `render_pool` caps each section (best first) but always shows
+   new/gem/researched cards. Theme queries are sanitized (`sanitize_theme_queries`) so they can't
+   widen identity/format.
+4. **Select** (`LLMService.select_cards`): the model returns pool numbers grouped by role - the core
+   from high-inclusion EDHREC cards, about 10-15 exploration slots for `[new]`/`[gem]`/`[researched]`.
+   Cards whose rules text allows any number of copies (Hare Apparent, Relentless Rats; tag
+   `[any number]`/`[up to N]`, `PoolCard.max_copies`) can be picked as `{"card": n, "count": k}`.
+5. **Assemble** (`assemble_deck`): exact deck size (extra copies use up nonland slots), role targets
+   protected when the model over-picks (up to `EXPLORE_KEEP` exploration picks survive), gaps filled
+   from the best-ranked pool cards, game-changer limit enforced, basics added; then
+   `_enforce_land_count` and `_balance_basic_lands` run as before.
+
+The matched themes and the researched cards that made the pool are stored on the plan
+(`DeckPlan.edhrec_themes`, `research_cards`), so revisions reuse them without another web search.
 
 Without a concept the same pool is assembled with default targets (`source="heuristic"`).
 If the plan has no usable theme queries, `fallback_theme_queries` derives them from the concept text.
@@ -240,14 +267,35 @@ UPDATED plan and asks for a real number of swaps, and `_direction_plan` stores t
 subtheme's queries are added to the old ones, up to 6; `DeckPlan.concept` replaces the original
 prompt in later revisions).
 
-**Plans persist across revisions.** Builds return `DeckResponse.plan` (`DeckPlan`: strategy + theme
-queries); the frontend sends it back as `RevampDeckRequest.plan`. Revamp puts the plan first in the
-prompt, re-runs its theme queries to offer on-theme candidates (`render_theme_candidates`), and keeps
-the plan unless the LLM reports `plan.changed` (only for requests that explicitly change the game plan;
-`_next_plan`). Imported decks with no plan adopt the one the first revision infers.
-Revamp still uses the name-based single-call flow, but now drops cards that fail validation.
+A theme change also re-matches EDHREC themes and runs fresh web research for the new concept
+(added to the old results for a subtheme, replacing them for a new plan).
+
+**Plans persist across revisions.** Builds return `DeckResponse.plan` (`DeckPlan`: strategy, theme
+queries, EDHREC themes, researched cards...); the frontend sends it back as `RevampDeckRequest.plan`.
+Revamp re-runs the plan's sources to offer candidates and keeps the plan unless the LLM reports
+`plan.changed` (only for requests that explicitly change the game plan; `_next_plan`). Imported decks
+with no plan adopt the one the first revision infers.
+
+**Revisions follow the request first.** The revamp prompt leads with the change request ("do
+everything it asks"); the game plan only guides what to add where the request is silent, and cutting
+theme cards is allowed when asked. Vague quality requests ("more cohesive", "feels weak") mean 8-15
+swaps of the weakest, least on-plan cards. The model fills `request_analysis` (asks, cuts,
+swap_count) before its swaps. Candidates (`render_revision_candidates`) always include on-theme,
+fresh (new/gem/researched), EDHREC-proven and per-role sections, so "more removal" has real options.
+Revamp uses the name-based single-call flow and drops cards that fail validation;
+`_resolve_removed_names` first maps the model's "removed" names onto the deck's spelling (front face
+of DFCs, curly quotes, case) - an unmatched removal used to silently void the swap. If the applied
+swaps changed fewer cards than needed (1, or a third of a theme change's swap target),
+`_apply_revision_with_retry` calls the model once more with `feedback` (`swaps._revision_feedback`:
+no swaps, removals not in the deck, notes from the failed attempt) and keeps the better result.
+Additional copies of multi-copy cards are allowed through `_apply_listed_swaps(multi_copy=...)`.
+
 Scryfall requests are spaced 500ms apart for search/named/collection endpoints (100ms for others)
-with 429 retry/backoff - bursts above that earned 16-60s penalties.
+with 429 retry/backoff - bursts above that earned 16-60s penalties. `get_collection` retries a failed
+batch once, retries split/room cards ("Dusk // Dawn") in one batch by front face, and stops
+one-by-one `get_card` recovery after `_MAX_INDIVIDUAL_RECOVERY` names: with pools of ~500 EDHREC
+names, per-name recovery took minutes and triggered 60s rate-limit penalties. The pool treats network
+errors (`httpx.HTTPError`) like failed searches, and EDHREC failures just leave that source empty.
 
 ### LLM providers
 
@@ -255,7 +303,8 @@ with 429 retry/backoff - bursts above that earned 16-60s penalties.
 circuit breaker; the vendor call itself is delegated to an adapter in `backend/app/services/llm_providers.py`
 (`GeminiProvider` / `OpenAIProvider`, built by `create_provider` from `LLM_PROVIDER`). An adapter only has to
 implement `generate_json_text(prompt)` (JSON mode, raise `LLMEmptyResponseError` on an empty reply) and
-`is_retryable(exc)`. If the selected provider has no API key — or `LLM_PROVIDER` is unrecognised — the
+`is_retryable(exc)`; `generate_research_text(prompt)` (web search on, no JSON mode) is optional - without
+it, research falls back to the model's own knowledge. If the selected provider has no API key — or `LLM_PROVIDER` is unrecognised — the
 service is disabled and the app behaves exactly as it does with no key. Adding another vendor means one new
 adapter class plus a branch in `create_provider`. `GET /api/health` reports the active `llm_provider` label,
 which the frontend header displays.

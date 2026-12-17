@@ -22,6 +22,9 @@ _REQUEST_DELAY = 0.1  # Scryfall asks for 50-100ms between calls (~10/s max).
 _HEAVY_ENDPOINT_DELAY = 0.5
 _HEAVY_ENDPOINTS = ("/cards/search", "/cards/named", "/cards/collection", "/cards/random")
 _MAX_429_RETRIES = 3
+# Names a collection lookup re-tries one by one (up to 3 requests each, 500ms apart).
+# Fine for a deck's few misses; a candidate pool's hundreds of names would take minutes.
+_MAX_INDIVIDUAL_RECOVERY = 25
 _PARTNER_WITH_RE = re.compile(r"partner with\s+([^\n(]+)", re.IGNORECASE)
 _PARTNER_VARIANT_RE = re.compile(r"partner[—-]\s*([^\n(]+)", re.IGNORECASE)
 _TRAILING_SET_CODE_RE = re.compile(
@@ -353,15 +356,63 @@ class ScryfallClient:
 
         async def fetch_chunk(chunk: list[str]) -> dict[str, Any]:
             payload = {"identifiers": [{"name": n} for n in chunk]}
+            for attempt in range(2):
+                try:
+                    return await self._post("/cards/collection", payload)
+                except (ScryfallError, httpx.HTTPError) as exc:
+                    self._logger.warning(
+                        "Scryfall collection batch of %d failed (attempt %d): %r", len(chunk), attempt + 1, exc
+                    )
+            # If the batch keeps failing, queue them all up for individual recovery
+            return {"data": [], "not_found": [{"name": n} for n in chunk]}
+
+        recovery_left = _MAX_INDIVIDUAL_RECOVERY
+
+        async def recover(name: str) -> Optional[dict[str, Any]]:
+            nonlocal recovery_left
+            if recovery_left <= 0:
+                return None
+            recovery_left -= 1
             try:
-                return await self._post("/cards/collection", payload)
-            except ScryfallError:
-                # If the batch completely fails, queue them all up for individual recovery
-                return {"data": [], "not_found": [{"name": n} for n in chunk]}
+                return await self.get_card(name)
+            except httpx.HTTPError as exc:
+                self._logger.warning("Scryfall lookup of %r failed: %r", name, exc)
+                return None
 
         # Batches run concurrently (request starts are still spaced by _throttle).
         chunks = [missing_names[i:i + chunk_size] for i in range(0, len(missing_names), chunk_size)]
         responses = await asyncio.gather(*(fetch_chunk(chunk) for chunk in chunks))
+
+        # Split and room cards ("Dusk // Dawn") are often missed under their full name but
+        # found by their first half - one more batch instead of a slow lookup per name.
+        split_missing = {
+            nf["name"].split(" // ")[0].strip(): nf["name"]
+            for response_data in responses
+            for nf in response_data.get("not_found", [])
+            if " // " in (nf.get("name") or "")
+        }
+        if split_missing:
+            fronts = list(split_missing)
+            retry = await asyncio.gather(
+                *(fetch_chunk(fronts[i:i + chunk_size]) for i in range(0, len(fronts), chunk_size))
+            )
+            for response_data in retry:
+                for card in response_data.get("data", []):
+                    full = (card.get("name") or "").strip()
+                    for front, requested in split_missing.items():
+                        if full.lower() == requested.lower() or full.split(" // ")[0].lower() == front.lower():
+                            self._collection_cache[requested.lower()] = card
+            responses = [
+                {
+                    **response_data,
+                    "not_found": [
+                        nf
+                        for nf in response_data.get("not_found", [])
+                        if (nf.get("name") or "").lower() not in self._collection_cache
+                    ],
+                }
+                for response_data in responses
+            ] + [{"data": r.get("data", []), "not_found": []} for r in retry]
 
         for response_data in responses:
 
@@ -385,7 +436,7 @@ class ScryfallClient:
                     continue
                 
                 # Fetch individually using our fallback logic
-                card = await self.get_card(nf_name)
+                card = await recover(nf_name)
                 if card:
                     self._collection_cache[nf_name.lower()] = card
                     
@@ -401,13 +452,17 @@ class ScryfallClient:
                 results.append(self._collection_cache[lower_name])
             else:
                 # Absolute last resort if it somehow slipped through
-                card = await self.get_card(name)
+                card = await recover(name)
                 if card:
                     self._collection_cache[lower_name] = card
                     results.append(card)
 
+        if recovery_left <= 0:
+            self._logger.info(
+                "Collection lookup: stopped one-by-one recovery after %d names", _MAX_INDIVIDUAL_RECOVERY
+            )
         return results
-    
+
 
     async def search(
         self, query: str, order: str = "edhrec", direction: str = "auto", limit: int = 175

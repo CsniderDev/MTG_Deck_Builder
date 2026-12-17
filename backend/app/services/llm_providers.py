@@ -33,6 +33,14 @@ class LLMProvider(Protocol):
         """Send ``prompt`` in JSON mode and return the response text (non-empty)."""
         ...
 
+    async def generate_research_text(self, prompt: str) -> str:
+        """Send ``prompt`` with web search enabled and return the response text.
+
+        Search tools can't be combined with strict JSON mode, so the prompt asks for
+        JSON and the caller parses it tolerantly.
+        """
+        ...
+
     def is_retryable(self, exc: Exception) -> bool:
         """Return True for transient failures worth retrying."""
         ...
@@ -75,6 +83,27 @@ class GeminiProvider:
                 ),
             ),
         )
+        return self._text_of(response)
+
+    async def generate_research_text(self, prompt: str) -> str:
+        from google.genai import types as genai_types
+
+        response = await self._client.aio.models.generate_content(
+            model=self.model,
+            contents=prompt,
+            config=genai_types.GenerateContentConfig(
+                tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+                thinking_config=(
+                    genai_types.ThinkingConfig(thinking_budget=self._thinking_budget)
+                    if self._thinking_budget >= 0
+                    else None
+                ),
+            ),
+        )
+        return self._text_of(response)
+
+    @staticmethod
+    def _text_of(response) -> str:
         text = (getattr(response, "text", "") or "").strip()
         if not text:
             candidates = getattr(response, "candidates", None) or []
@@ -122,6 +151,26 @@ class OpenAIProvider:
                 f"finish_reason={getattr(choice, 'finish_reason', None)} "
                 f"refusal={getattr(message, 'refusal', None)}"
             )
+        return text
+
+    async def generate_research_text(self, prompt: str) -> str:
+        # The Responses API's hosted web search; older accounts/models only know the
+        # preview tool name, so fall back to it once.
+        import openai
+
+        response = None
+        for tool in ("web_search", "web_search_preview"):
+            try:
+                response = await self._client.responses.create(
+                    model=self.model, input=prompt, tools=[{"type": tool}]
+                )
+                break
+            except openai.BadRequestError:
+                if tool == "web_search_preview":
+                    raise
+        text = (getattr(response, "output_text", "") or "").strip()
+        if not text:
+            raise LLMEmptyResponseError(f"status={getattr(response, 'status', None)}")
         return text
 
     def is_retryable(self, exc: Exception) -> bool:
