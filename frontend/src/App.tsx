@@ -13,8 +13,12 @@ import type {
   MagicCard,
 } from './types';
 
-const TRAILING_SET_CODE_RE = /\s*(?:\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])(?=\s*[0-9]+[A-Za-z]?(?:\s*[*★☆])*\s*$)\s*/;
-const TRAILING_COLLECTOR_NUMBER_RE = /\s+[0-9]+[A-Za-z]?(?:\s*[*★☆])*\s*$/;
+// Version details pasted decklists put after a card name, e.g. ManaBox's
+// "1 Vandalblast (PIP) 355 *F*": finish markers (*F* foil, *E* etched, a bare * or star),
+// then the set code in () or [] with an optional collector number (355, 15p, 2X2-117, 148*).
+const TRAILING_FINISH_RE = /(?:\s*(?:\*[A-Za-z]{1,2}\*|[*\u2605\u2606]))+\s*$/;
+const TRAILING_SET_CODE_RE = /\s*(?:\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])\s*(?:[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)?\s*$/;
+const TRAILING_COLLECTOR_NUMBER_RE = /\s+[0-9]+[A-Za-z]?\s*$/;
 
 type DeckSession =
   | { mode: 'build'; values: DeckFormValues }
@@ -138,10 +142,10 @@ const BASIC_LAND_NAMES = new Set(['Plains', 'Island', 'Swamp', 'Mountain', 'Fore
 
 function scrubDecklistCardName(rawName: string): string {
   /** Remove trailing set-code / collector-number decorations from pasted decklist entries. */
-  return rawName
-    .replace(TRAILING_SET_CODE_RE, ' ')
-    .replace(TRAILING_COLLECTOR_NUMBER_RE, '')
-    .trim();
+  const withoutFinish = rawName.replace(TRAILING_FINISH_RE, '');
+  const withoutSet = withoutFinish.replace(TRAILING_SET_CODE_RE, '');
+  // A bare collector number counts only when no set code was found ("Sol Ring 251").
+  return (withoutSet === withoutFinish ? withoutSet.replace(TRAILING_COLLECTOR_NUMBER_RE, '') : withoutSet).trim();
 }
 
 function parseDecklistText(decklistText: string, commanderNames: string[]): MagicCard[] {

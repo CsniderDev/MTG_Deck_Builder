@@ -327,4 +327,44 @@ describe('App', () => {
       { name: 'Arcane Signet', count: 1 },
     ]);
   });
+
+  it('sends only card names for a ManaBox export with set codes, collector numbers and foil markers', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      routedFetch([
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
+        ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(1))],
+        [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
+      ]),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText(/with gemini guidance/i);
+
+    await user.click(screen.getByRole('tab', { name: /start from existing decklist/i }));
+    await user.type(screen.getByLabelText(/commander/i), "Caesar, Legion's Emperor");
+    await user.type(screen.getByLabelText(/what should the ai do to this deck/i), 'clean this up');
+    await user.click(screen.getByLabelText(/existing decklist/i));
+    await user.paste(
+      [
+        '//COMMANDER',
+        "1 Caesar, Legion's Emperor (PIP) 1 *F*",
+        '',
+        '1 Vandalblast (PIP) 355',
+        '1 Lightning Bolt (PLST) 2X2-117 *F*',
+        '1 Fire // Ice (MH2) 290 *E*',
+        '12 Mountain (PIP) 323',
+      ].join('\n'),
+    );
+    await user.click(screen.getByRole('button', { name: /revise decklist/i }));
+
+    await screen.findByText(/v1/);
+    const body = JSON.parse(fetchSpy.mock.calls.find((call) => call[0] === '/api/decks/revamp')[1].body);
+    expect(body.previous_decklist).toEqual([
+      { name: 'Vandalblast', count: 1 },
+      { name: 'Lightning Bolt', count: 1 },
+      { name: 'Fire // Ice', count: 1 },
+      { name: 'Mountain', count: 12 },
+    ]);
+  });
 });
