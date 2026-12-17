@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import DeckResult from '../src/components/DeckResult';
+import DeckResult, { buildDeckText } from '../src/components/DeckResult';
 
 function makeDeck(overrides = {}) {
   return {
@@ -56,7 +56,8 @@ describe('DeckResult', () => {
     render(<DeckResult deck={makeDeck()} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
     expect(screen.getByRole('heading', { name: /^Ramp \(2\)$/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /^Removal \(1\)$/i })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /^Land \(8\)$/i })).toBeInTheDocument();
+    // A "Land" category joins the Lands group.
+    expect(screen.getByRole('heading', { name: /^Lands \(8\)$/i })).toBeInTheDocument();
     expect(screen.getByText(/Sol Ring/)).toBeInTheDocument();
     expect(screen.getByText(/Arcane Signet/)).toBeInTheDocument();
   });
@@ -86,10 +87,18 @@ describe('DeckResult', () => {
 
     expect(writeText).toHaveBeenCalledTimes(1);
     const text = writeText.mock.calls[0][0];
-    expect(text).toContain("1 Atraxa, Praetors' Voice");
+    // The commander sits under a //COMMANDER header, then a blank line, then the 99.
+    expect(text.startsWith("//COMMANDER\n1 Atraxa, Praetors' Voice\n\n")).toBe(true);
     expect(text).toContain('1 Sol Ring');
     expect(text).toContain('8 Forest');
+    expect(text.match(/Atraxa/g)).toHaveLength(1);
     expect(await screen.findByRole('button', { name: /copied/i })).toBeInTheDocument();
+  });
+
+  it('exports both partner commanders under the //COMMANDER header', () => {
+    const deck = makeDeck({ secondary_commander: { name: 'Thrasios, Triton Hero', count: 1 } });
+    const text = buildDeckText(deck);
+    expect(text.startsWith("//COMMANDER\n1 Atraxa, Praetors' Voice\n1 Thrasios, Triton Hero\n\n8 Forest\n")).toBe(true);
   });
 
   it('submits the change request through onRevamp and clears the textarea on success', async () => {

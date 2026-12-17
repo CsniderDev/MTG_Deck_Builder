@@ -31,6 +31,20 @@ export default function CommanderAutocomplete({
   const listId = useId();
   
   const skipNextFetchRef = useRef<boolean>(false);
+  // The search in flight, so clearing the input can cancel it before the debounce catches up.
+  const inFlightRef = useRef<AbortController | null>(null);
+
+  // Below the minimum query the list closes at once - a slow answer for the old text
+  // must not reopen it under an empty input.
+  useEffect(() => {
+    if (localSuggestions || value.trim().length >= MIN_QUERY) return;
+    inFlightRef.current?.abort();
+    inFlightRef.current = null;
+    setSuggestions([]);
+    setOpen(false);
+    setActiveIndex(-1);
+    setLoading(false);
+  }, [value, localSuggestions]);
 
   // 1. Track the debounced string stream
   const debouncedSearchTerm = useDebounce(value, DEBOUNCE_MS);
@@ -64,6 +78,7 @@ export default function CommanderAutocomplete({
     }
 
     const controller = new AbortController();
+    inFlightRef.current = controller;
     setLoading(true);
 
     async function fireAPI() {
@@ -72,7 +87,8 @@ export default function CommanderAutocomplete({
           signal: controller.signal,
           commanderOnly,
         });
-        
+        if (controller.signal.aborted) return; // cancelled while the answer was on its way
+
         setSuggestions(names);
         setOpen(names.length > 0);
         setActiveIndex(-1);

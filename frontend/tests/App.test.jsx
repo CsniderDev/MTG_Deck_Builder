@@ -112,7 +112,7 @@ describe('App', () => {
   it('renders LLM substitution explanations after a revamp', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
-        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
         ['/api/decks/build', () => jsonResponse(makeDeckPayload(1))],
         [
           '/api/decks/revamp',
@@ -154,7 +154,7 @@ describe('App', () => {
   it('can locally revert an unwanted substitution from the diff panel', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
-        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
         [
           '/api/decks/build',
           () =>
@@ -218,7 +218,7 @@ describe('App', () => {
   it('keeps the revamp prompt when the returned deck is unchanged', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
-        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
         ['/api/decks/build', () => jsonResponse(makeDeckPayload(1))],
         ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(2))],
         [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
@@ -244,7 +244,7 @@ describe('App', () => {
   it('surfaces error messages from the API', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
-        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
         [
           '/api/decks/build',
           () =>
@@ -270,7 +270,7 @@ describe('App', () => {
   it('can start from an existing decklist and call the revamp endpoint directly', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
-        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
         ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(1))],
         [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
       ]),
@@ -301,7 +301,7 @@ describe('App', () => {
   it('strips trailing set code and collector number noise from pasted decklists', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
-        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
         ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(1))],
         [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
       ]),

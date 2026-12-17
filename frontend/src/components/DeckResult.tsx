@@ -46,12 +46,18 @@ export function groupByType(cards: MagicCard[]): [string, MagicCard[]][] {
     .map(([group, list]) => [GROUP_LABELS[group] || group, [...list].sort((x, y) => x.name.localeCompare(y.name))]);
 }
 
-function buildDeckText(deck: DeckResponse): string {
-  /** Convert a rendered deck into a text decklist suitable for clipboard export. */
-  const lines: string[] = [`1 ${deck.commander.name}`];
+export function buildDeckText(deck: DeckResponse): string {
+  /**
+   * Convert a rendered deck into a text decklist suitable for clipboard export.
+   * The command zone comes first under a "//COMMANDER" header (both partners when there
+   * are two), then a blank line and the 99, so apps like ManaBox put the commander in its
+   * commander slot. The app's own decklist import skips "//" lines.
+   */
+  const lines: string[] = ['//COMMANDER', `1 ${deck.commander.name}`];
   if (deck.secondary_commander) {
     lines.push(`1 ${deck.secondary_commander.name}`);
   }
+  lines.push('');
   for (const [, cards] of groupByType(deck.decklist)) {
     for (const card of cards) lines.push(`${card.count} ${card.name}`);
   }
