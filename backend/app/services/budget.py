@@ -201,7 +201,7 @@ def enforce_budget(
     in_deck = {card.name.lower() for card in decklist}
     blocked = {name.strip().lower() for name in excluded} | in_deck
     pool = [c for c in candidates if c.key not in blocked and price_of(c) is not None]
-    pool_roles = {c.key: set(c.roles) for c in candidates}
+    pool_roles = {c.key: set(c.roles) | c.jobs for c in candidates}
     colors = [c for c in "WUBRG" if c in identity] or ["C"]
     per_card = budget / 99
     swaps: list[tuple[MagicCard, MagicCard]] = []
@@ -233,7 +233,7 @@ def enforce_budget(
             def rank(c: PoolCard) -> tuple:
                 price = price_of(c) or 0.0
                 return (
-                    bool(roles & c.roles - {"synergy"}),  # does the same job
+                    bool(roles & (c.roles | c.jobs) - {"synergy"}),  # does the same job
                     "theme" in c.roles,  # on-concept over generic
                     price <= per_card,  # fits the average card budget
                     c.score(),
@@ -289,7 +289,7 @@ def cheaper_alternative(
     same-role card that still costs less than ``card``.
     """
     candidates = list(candidates)
-    pool_roles = {c.key: set(c.roles) for c in candidates}
+    pool_roles = {c.key: set(c.roles) | c.jobs for c in candidates}
     roles = _roles_of(card, pool_roles) - {"synergy"}
     current = price_of(card) or 0.0
     if not roles or current <= 0:
@@ -300,7 +300,7 @@ def cheaper_alternative(
         if c.key not in blocked
         and c.key != card.name.lower()
         and c.is_land == land
-        and roles & c.roles
+        and roles & (c.roles | c.jobs)
         and (price_of(c) is not None and price_of(c) < current)
     ]
     fitting = [c for c in options if (price_of(c) or 0) <= target_price]
@@ -322,7 +322,7 @@ def replacement_for(
     spells; ``max_price`` (when set) keeps the stand-in within the budget's per-card cap.
     """
     candidates = list(candidates)
-    pool_roles = {c.key: set(c.roles) for c in candidates}
+    pool_roles = {c.key: set(c.roles) | c.jobs for c in candidates}
     roles = _roles_of(card, pool_roles) - {"synergy"}
     land = _is_land(card)
     options = [
@@ -334,7 +334,7 @@ def replacement_for(
     ]
     if not options:
         return None
-    return max(options, key=lambda c: (bool(roles & c.roles), "theme" in c.roles, c.score()))
+    return max(options, key=lambda c: (bool(roles & (c.roles | c.jobs)), "theme" in c.roles, c.score()))
 
 
 def budget_note(budget: Optional[float], total: float, swaps: list[tuple[MagicCard, MagicCard]]) -> list[str]:

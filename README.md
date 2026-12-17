@@ -436,7 +436,7 @@ Applying and tidying the swaps a revision proposes.
   swaps that break the land floor or the budget.
 - `_drop_invalid_revamp_cards` — drops additions that fail validation.
 
-### `backend/app/services/card_pool.py`, `concept_sources.py` and `budget.py`
+### `backend/app/services/card_pool.py`, `concept_sources.py`, `deck_roles.py` and `budget.py`
 
 - `card_pool.py` — `build_card_pool` gathers numbered candidates checked for
   legality, identity and bracket rules: the commander's EDHREC page and its
@@ -448,6 +448,12 @@ Applying and tidying the swaps a revision proposes.
   `render_revision_candidates` lists what a revision may add, by section.
 - `concept_sources.py` — `match_edhrec_themes` (concept -> the commander's
   EDHREC theme slugs) and `research_entries` (cleans up web-research results).
+- `deck_roles.py` — reads what each card does from its rules text (ramp, card
+  draw, removal, board wipe, protection, finisher). A card that does two jobs
+  counts for both, which frees slots for the theme. Also holds the role targets
+  per bracket, the lower targets for a commander that draws or ramps itself,
+  the land count from the curve (28 + 2 x colors + average mana value) and the
+  "Deck roles" note added to every build and revision.
 - `budget.py` — `parse_budget` reads a cap from the concept or change
   request; `enforce_budget` swaps the priciest cards for cheaper same-role ones.
 

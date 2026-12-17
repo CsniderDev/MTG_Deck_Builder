@@ -5,6 +5,7 @@ import pytest
 
 from app.services.card_pool import (
     EXPLORE_KEEP,
+    FILL_ROLES,
     CardPool,
     assemble_deck,
     build_card_pool,
@@ -83,15 +84,22 @@ def test_clamp_targets_bounds_values_and_fills_theme():
     targets = clamp_targets({"lands": 60, "ramp": 99, "draw": "ten", "removal": -3, "wipe": 2}, 99)
     assert targets["lands"] == 40
     assert targets["removal"] == 0
-    assert targets["draw"] == 10  # default for a non-number
-    assert targets["theme"] >= 15
-    assert sum(targets[k] for k in ("ramp", "draw", "removal", "wipe", "theme")) == 99 - 40
+    assert targets["draw"] == 9  # default for a non-number
+    assert targets["theme"] >= 20
+    assert sum(targets[k] for k in (*FILL_ROLES, "theme")) == 99 - 40
 
 
 def test_clamp_targets_defaults_for_missing_plan():
     targets = clamp_targets(None, 98)
+    assert targets["lands"] == 37
+    assert targets["protection"] == 2 and targets["finisher"] == 6
+    assert sum(targets[k] for k in (*FILL_ROLES, "theme")) == 98 - 37
+
+
+def test_clamp_targets_high_power_defaults_favor_compact_wins():
+    targets = clamp_targets(None, 99, bracket=4)
     assert targets["lands"] == 36
-    assert sum(targets[k] for k in ("ramp", "draw", "removal", "wipe", "theme")) == 98 - 36
+    assert targets["finisher"] == 3 and targets["removal"] == 8
 
 
 # --- building the pool --------------------------------------------------------------------
@@ -252,7 +260,8 @@ def test_assemble_protects_role_cards_when_model_overpicks_theme_first():
     picks += [f"removal {i}" for i in range(8)] + [f"wipe {i}" for i in range(3)] + [f"draw {i}" for i in range(10, 12)]
     picks += [f"ramp {i}" for i in range(10, 12)] + [f"Dual {i}" for i in range(6)]
     notes = []
-    deck = assemble_deck(pool, picks, TARGETS, 99, {"W", "U", "B", "G"}, 3, notes)
+    # Two colors at mana value 1: the curve formula (28 + 2x2 + 1 = 33 -> 35) asks for no more lands.
+    deck = assemble_deck(pool, picks, TARGETS, 99, {"W", "U"}, 3, notes)
     names = {c.name for c in deck}
     assert sum(c.count for c in deck) == 99
     # 61 + 4 extra nonland picks for 63 slots: all role targets kept, extra role picks

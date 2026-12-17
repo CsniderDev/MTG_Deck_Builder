@@ -42,6 +42,20 @@ from ..constants import (
     takes_extra_turn,
 )
 from ..models.schemas import MagicCard
+from .deck_roles import (
+    JOB_LABELS,
+    JOB_ROLES,
+    MIN_THEME_SLOTS,
+    TARGET_RANGES,
+    average_mana_value,
+    card_jobs,
+    curve_cap,
+    default_targets,
+    is_one_sided_wipe,
+    jobs_label,
+    mana_value,
+    recommended_lands,
+)
 from .scryfall import ScryfallError
 
 logger = logging.getLogger(__name__)
@@ -78,8 +92,16 @@ ROLE_SEARCHES: dict[str, tuple[str, int]] = {
     "draw": ("otag:card-advantage -t:land", 25),
     "removal": ("otag:removal -t:land", 25),
     "wipe": ("otag:board-wipe -t:land", 10),
+    "protection": ("otag:protection -t:land", 15),
+    "finisher": (
+        '(otag:overrun or otag:extra-combat or o:"each opponent loses" or o:"you win the game") -t:land',
+        15,
+    ),
     "land": ('t:land -t:basic (o:"add {" or o:"search your library")', 30),
 }
+# High-Power and Unlimited decks win with a few compact threats and tutors to find them.
+TUTOR_SEARCH = ("otag:tutor -otag:ramp -t:land", 15)
+TUTOR_MIN_BRACKET = 4
 THEME_POPULAR_LIMIT = 50  # the tail of this list is where theme-relevant deep cuts live
 THEME_NEW_LIMIT = 12
 GENERAL_NEW_LIMIT = 15
@@ -94,19 +116,26 @@ MAX_THEME_QUERY_CHARS = 120
 MAX_AVOID_QUERIES = 3
 AVOID_SEARCH_LIMIT = 175
 # Roles whose searches make a card useful even if an avoid search also matches it.
-_USEFUL_ROLES = {"theme", "ramp", "draw", "removal", "wipe", "land"}
+_USEFUL_ROLES = {"theme", "land", "tutor", *JOB_ROLES}
 
 # Category label shown in the UI, by priority when a card has several roles.
 ROLE_LABELS = [
     ("land", "Land"),
     ("wipe", "Board Wipe"),
     ("removal", "Removal"),
+    ("protection", "Protection"),
     ("draw", "Card Draw"),
     ("ramp", "Ramp"),
+    ("finisher", "Finisher"),
+    ("tutor", "Tutor"),
     ("theme", "Theme"),
     ("synergy", "Synergy"),
 ]
-FILL_ROLES = ("ramp", "draw", "removal", "wipe")
+_ROLE_OF_LABEL = {label: role for role, label in ROLE_LABELS}
+# Jobs with slot targets; a card counts toward every job its rules text does.
+FILL_ROLES = JOB_ROLES
+# A deck with this many creatures doesn't get symmetric board wipes from the filler.
+CREATURE_DECK = 25
 # Up to this many of the model's own [new]/[gem]/[researched] picks survive trimming.
 EXPLORE_KEEP = 12
 EXPLORE_TAGS = frozenset({"new", "gem", "researched"})
@@ -123,7 +152,7 @@ _NUMBER_WORDS = {
     "fifteen": 15, "twenty": 20,
 }
 
-DEFAULT_TARGETS = {"lands": 36, "ramp": 10, "draw": 10, "removal": 8, "wipe": 3}
+DEFAULT_TARGETS = default_targets()
 
 # Scryfall keywords the LLM must not use in theme queries: the server adds its own
 # identity / legality filters and ordering, and these would override or widen them.
@@ -144,6 +173,21 @@ class PoolCard:
     inclusion: float = 0.0  # share of this commander's EDHREC decks running the card
     theme_inclusion: float = 0.0  # share of the commander's decks of the concept's theme
     note: str = ""  # why web research suggested the card
+    _text_jobs: Optional[set[str]] = field(default=None, repr=False, compare=False)
+
+    @property
+    def jobs(self) -> set[str]:
+        """Every job the card does: from the role searches that found it and its rules text.
+
+        Solemn Simulacrum is {"ramp", "draw"}, so it counts toward both targets.
+        """
+        if self._text_jobs is None:
+            self._text_jobs = card_jobs(oracle_text(self.data), self.type_line)
+        return (self.roles & set(JOB_ROLES)) | self._text_jobs
+
+    @property
+    def mana_value(self) -> float:
+        return mana_value(self.data)
 
     @property
     def name(self) -> str:
@@ -243,7 +287,11 @@ class CardPool:
         return card
 
     def ranked(self, role: Optional[str] = None) -> list[PoolCard]:
-        cards = [c for c in self.cards if role is None or role in c.roles]
+        """Cards with ``role`` (for jobs: any card doing it), best first."""
+        cards = [
+            c for c in self.cards
+            if role is None or role in c.roles or (role in JOB_ROLES and role in c.jobs)
+        ]
         return sorted(cards, key=lambda c: c.score(), reverse=True)
 
 
@@ -363,12 +411,17 @@ def _is_valid(
     return None
 
 
-def _base_searches(identity: set[str], since: str) -> list[tuple[Optional[str], Optional[str], str, str, str, int]]:
-    """Searches that depend only on the color identity (role staples, newest cards)."""
+def _base_searches(
+    identity: set[str], since: str, bracket: Optional[int] = None
+) -> list[tuple[Optional[str], Optional[str], str, str, str, int]]:
+    """Searches that depend only on the color identity and bracket (role staples, newest cards)."""
     base = _identity_filter(identity)
     searches: list[tuple[Optional[str], Optional[str], str, str, str, int]] = []
     for role, (fragment, limit) in ROLE_SEARCHES.items():
         searches.append((role, None, f"{fragment} {base}", "edhrec", "auto", limit))
+    if (bracket or 0) >= TUTOR_MIN_BRACKET:
+        fragment, limit = TUTOR_SEARCH
+        searches.append(("tutor", None, f"{fragment} {base}", "edhrec", "auto", limit))
     searches.append(
         ("synergy", "new", f"{base} -t:land new:card date>={since}", "released", "desc", GENERAL_NEW_LIMIT)
     )
@@ -380,7 +433,10 @@ def _since(today: Optional[date]) -> str:
 
 
 async def prefetch_base_searches(
-    scryfall: Any, command_zone: list[dict[str, Any]], today: Optional[date] = None
+    scryfall: Any,
+    command_zone: list[dict[str, Any]],
+    today: Optional[date] = None,
+    bracket: Optional[int] = None,
 ) -> None:
     """Warm the Scryfall search cache with the plan-independent searches.
 
@@ -388,7 +444,7 @@ async def prefetch_base_searches(
     already done when the pool is built.
     """
     identity = commander_identity(command_zone)
-    for _, _, query, order, direction, limit in _base_searches(identity, _since(today)):
+    for _, _, query, order, direction, limit in _base_searches(identity, _since(today), bracket):
         try:
             await scryfall.search(query, order=order, direction=direction, limit=limit)
         except (ScryfallError, AttributeError, httpx.HTTPError) as exc:
@@ -433,7 +489,7 @@ async def build_card_pool(
     since = _since(today)
 
     # (role, tag, query, order, direction, limit)
-    searches = _base_searches(identity, since)
+    searches = _base_searches(identity, since, bracket)
     for query in theme_queries:
         searches.append(("theme", None, f"({query}) {base}", "edhrec", "auto", THEME_POPULAR_LIMIT))
         searches.append(
@@ -641,6 +697,11 @@ def _card_line(card: PoolCard, include_prices: bool = False, numbered: bool = Tr
     tags = sorted(card.tags - {"edhrec", "edhrec theme", "edhrec tag"})
     if "theme" in card.roles and card.label != "Theme":
         tags.append("on-theme")  # matched a concept search but is listed under its role
+    jobs = card.jobs
+    if jobs and jobs != {_ROLE_OF_LABEL.get(card.label)}:
+        tags.append(jobs_label(jobs))  # e.g. "ramp+draw": counts toward both targets
+    if "wipe" in jobs:
+        tags.append("one-sided" if is_one_sided_wipe(oracle_text(card.data)) else "symmetric")
     if card.theme_inclusion >= 0.01:
         tags.append(f"theme {card.theme_inclusion:.0%}")
     if card.inclusion >= 0.01:
@@ -710,12 +771,19 @@ def play_share(card: PoolCard) -> str:
 
 
 def with_play_shares(entries: list[dict[str, Any]], pool: CardPool) -> list[dict[str, Any]]:
-    """Decklist entries with a ``played`` field from the pool's EDHREC data, where known."""
+    """Decklist entries with ``played`` (the pool's EDHREC shares) and ``roles`` (the jobs
+    the card does, e.g. "ramp+draw") fields, where known."""
     annotated = []
     for entry in entries:
         card = pool.get(str(entry.get("name") or ""))
+        extra: dict[str, Any] = {}
         share = play_share(card) if card is not None else ""
-        annotated.append({**entry, "played": share} if share else entry)
+        if share:
+            extra["played"] = share
+        jobs = card.jobs if card is not None else card_jobs(oracle_text(entry), entry.get("type_line"))
+        if jobs:
+            extra["roles"] = jobs_label(jobs)
+        annotated.append({**entry, **extra} if extra else entry)
     return annotated
 
 
@@ -727,6 +795,8 @@ _REVISION_SECTIONS = (
     ("draw", "Card draw", 8),
     ("removal", "Removal / interaction", 8),
     ("wipe", "Board wipes", 4),
+    ("protection", "Protection", 4),
+    ("finisher", "Finishers", 5),
     ("land", "Lands", 8),
 )
 
@@ -754,9 +824,12 @@ def render_revision_candidates(
         elif key == "synergy":
             cards = [c for c in available if "edhrec" in c.tags and not c.is_land and c.label == "Synergy"]
             cards.sort(key=lambda c: c.score(), reverse=True)
+        elif key == "land":
+            cards = [c for c in available if "land" in c.roles and c.is_land]
+            cards.sort(key=lambda c: c.score(), reverse=True)
         else:
-            cards = [c for c in available if key in c.roles and (key == "land") == c.is_land]
-            cards.sort(key=lambda c: ("theme" in c.roles, c.score()), reverse=True)
+            cards = [c for c in available if key in c.jobs and not c.is_land]
+            cards.sort(key=lambda c: ("theme" in c.roles, len(c.jobs) > 1, c.score()), reverse=True)
         picked = [c for c in cards if c.key not in shown][:limit]
         if not picked:
             continue
@@ -766,27 +839,39 @@ def render_revision_candidates(
     return "\n".join(lines)
 
 
-def clamp_targets(raw: Any, deck_size: int) -> dict[str, int]:
-    """Turn the LLM plan's role counts into safe, deck-size-consistent targets."""
+def clamp_targets(raw: Any, deck_size: int, bracket: Optional[int] = None) -> dict[str, int]:
+    """Turn the LLM plan's role counts into safe, deck-size-consistent targets.
+
+    Missing counts come from the bracket's defaults (``deck_roles.default_targets``).
+    ``creatures`` (0 = no target) is guidance only; it takes no slots of its own.
+    """
     raw = raw if isinstance(raw, dict) else {}
+    defaults = default_targets(bracket)
 
     def number(key: str, low: int, high: int) -> int:
         try:
-            value = int(raw.get(key, DEFAULT_TARGETS[key]))
+            value = int(raw.get(key, defaults[key]))
         except (TypeError, ValueError):
-            value = DEFAULT_TARGETS[key]
+            value = defaults[key]
         return max(low, min(high, value))
 
-    targets = {"lands": number("lands", 35, 40)}
+    targets = {"lands": number("lands", *TARGET_RANGES["lands"])}
     for role in FILL_ROLES:
-        targets[role] = number(role, 0, 15)
+        targets[role] = number(role, *TARGET_RANGES[role])
     nonland = deck_size - targets["lands"]
     fixed = sum(targets[r] for r in FILL_ROLES)
-    if fixed > nonland - 15:  # always leave room for the deck's actual theme
-        scale = (nonland - 15) / fixed
+    if fixed > nonland - MIN_THEME_SLOTS:  # always leave room for the deck's actual theme
+        scale = (nonland - MIN_THEME_SLOTS) / fixed
         for role in FILL_ROLES:
             targets[role] = int(targets[role] * scale)
     targets["theme"] = nonland - sum(targets[r] for r in FILL_ROLES)
+    targets["creatures"] = number("creatures", 0, 50)
+    return targets
+
+
+def retheme(targets: dict[str, int], deck_size: int) -> dict[str, int]:
+    """Recompute the theme count after role targets changed."""
+    targets["theme"] = deck_size - targets["lands"] - sum(targets[r] for r in FILL_ROLES)
     return targets
 
 
@@ -839,6 +924,8 @@ def assemble_deck(
     """
     land_target = targets["lands"]
     nonland_target = deck_size - land_target
+    colors = identity & set("WUBRG")
+    max_curve = curve_cap(bracket)
     chosen: list[PoolCard] = []
     seen: set[str] = set()
     gc_count = 0
@@ -884,7 +971,8 @@ def assemble_deck(
         card = pool.get(ref)
         if card is not None and count > 1 and card.max_copies > 1:
             copies[card.key] = max(copies.get(card.key, 1), min(count, card.max_copies))
-    room = max(0, nonland_target - sum(targets.get(r, 0) for r in FILL_ROLES) - 5)
+    # Role targets shrink to 60% at most when copies take their slots (_scale_roles_for_copies).
+    room = max(0, nonland_target - sum(-(-targets.get(r, 0) * 6 // 10) for r in FILL_ROLES) - 5)
     while sum(n - 1 for n in copies.values()) > room:
         biggest = max(copies, key=copies.get)
         copies[biggest] -= 1
@@ -901,6 +989,22 @@ def assemble_deck(
             take(card, picked=True)
     if unknown:
         notes.append(f"Ignored {len(unknown)} pick(s) that were not in the candidate pool.")
+
+    def average_mv(cards: list[PoolCard]) -> float:
+        return average_mana_value((c.mana_value, copies.get(c.key, 1)) for c in cards)
+
+    # Lands follow the curve: 28 + 2 x colors + average mana value (35-40). A plan that
+    # asked for fewer than its picks' curve needs gets the extra lands.
+    picked_spells = [c for c in chosen if not c.is_land]
+    if picked_spells:
+        wanted = recommended_lands(len(colors), average_mv(picked_spells), bracket)
+        if wanted > land_target:
+            notes.append(
+                f"Raised the land count from {land_target} to {wanted} for the picks' average "
+                f"mana value of {average_mv(picked_spells):.2f} ({max(1, len(colors))} color(s))."
+            )
+            nonland_target -= wanted - land_target
+            land_target = wanted
 
     nonlands = [c for c in chosen if not c.is_land]
     lands = [c for c in chosen if c.is_land]
@@ -919,18 +1023,45 @@ def assemble_deck(
         )
 
     # Fill roles the picks left short, then the theme, from the best-ranked candidates.
-    role_counts = Counter(role for card in nonlands for role in card.roles)
+    # Every job a card does counts, so a ramp+draw card fills both gaps at once.
+    role_counts = Counter(role for card in nonlands for role in card.jobs)
     filled: list[str] = []
 
-    def fill_from(candidates: list[PoolCard], limit: Optional[int] = None) -> int:
+    def fill_order(candidates: list[PoolCard], role: Optional[str] = None) -> list[PoolCard]:
+        """Proven cards first; among them on-theme, double-duty and (if the curve runs
+        high) cheaper cards; cheap ramp - 2 mana or less - before expensive ramp."""
+        high_curve = bool(nonlands) and average_mv(nonlands) > max_curve
+
+        def key(card: PoolCard):
+            score = card.score()
+            return (
+                not (high_curve and card.mana_value >= 5),
+                score[0],
+                "theme" in card.roles,
+                len(card.jobs) > 1,
+                role == "ramp" and card.mana_value <= 2,
+                score,
+            )
+
+        ordered = sorted(candidates, key=key, reverse=True)
+        if role == "wipe":
+            # One-sided wipes first; a creature deck gets no symmetric wipe from the
+            # filler at all (it would kill its own board - Blasphemous Act in a token deck).
+            creatures = sum(copies.get(c.key, 1) for c in nonlands if "Creature" in c.type_line)
+            one_sided = [c for c in ordered if is_one_sided_wipe(oracle_text(c.data))]
+            others = [c for c in ordered if c not in one_sided]
+            ordered = one_sided + ([] if creatures >= CREATURE_DECK else others)
+        return ordered
+
+    def fill_from(candidates: list[PoolCard], limit: Optional[int] = None, role: Optional[str] = None) -> int:
         added = 0
-        for card in candidates:
+        for card in fill_order(candidates, role):
             if len(nonlands) >= nonland_target or (limit is not None and added >= limit):
                 break
             if card.is_land or not take(card):
                 continue
             nonlands.append(card)
-            role_counts.update(card.roles)
+            role_counts.update(card.jobs)
             filled.append(card.name)
             added += 1
         return added
@@ -938,7 +1069,7 @@ def assemble_deck(
     for role in FILL_ROLES:
         shortfall = targets.get(role, 0) - role_counts[role]
         if shortfall > 0:
-            fill_from(pool.ranked(role), shortfall)
+            fill_from(pool.ranked(role), shortfall, role)
     fill_from(pool.ranked("theme"))
     fill_from(pool.ranked("synergy"))
     fill_from(pool.ranked())
@@ -948,9 +1079,14 @@ def assemble_deck(
             f"{', '.join(filled[:10])}{'...' if len(filled) > 10 else ''}."
         )
 
+    if nonlands and average_mv(nonlands) > max_curve:
+        notes.append(
+            f"The spells' average mana value is {average_mv(nonlands):.2f}, above the "
+            f"{max_curve:.1f} this bracket wants - consider swapping a few expensive cards for cheaper ones."
+        )
+
     # Lands: the LLM's nonbasic picks (or the best-ranked ones if it chose none),
     # leaving at least one basic per color for fetch effects; basics fill the rest.
-    colors = identity & set("WUBRG")
     max_nonbasic = max(0, land_target - len(colors))
     if not lands:
         lands = [c for c in pool.ranked("land") if c.key not in seen][
@@ -1028,9 +1164,9 @@ def _keep_with_roles(picks: list[PoolCard], targets: dict[str, int], slots: int)
         for card in picks:
             if counts[role] >= targets.get(role, 0) or len(kept) >= slots:
                 break
-            if role in card.roles and card not in kept:
+            if role in card.jobs and card not in kept:
                 kept.append(card)
-                counts.update(card.roles)
+                counts.update(card.jobs)
     # The model's own exploration picks (recent releases, deep cuts) come next.
     explore = [c for c in picks if EXPLORE_TAGS & c.tags and c not in kept]
     for card in explore[:EXPLORE_KEEP]:

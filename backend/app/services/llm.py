@@ -20,6 +20,7 @@ import httpx
 from ..config import get_settings
 from ..constants import GAMECHANGER_CATEGORIES, bracket_rules
 from .budget import budget_instructions
+from .deck_roles import JOB_LABELS, curve_cap, default_targets
 from .llm_providers import LLMEmptyResponseError, LLMProvider, create_provider
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,25 @@ def _bracket_extra_rules(bracket: int, tagged: bool = False) -> str:
     return (" " + " ".join(parts)) if parts else ""
 
 
+# A bare pool number like #12 right after "[", "," or ":" (never inside a string).
+_BARE_POOL_NUMBER_RE = re.compile(r'([\[,:]\s*)#(\d+)\b')
+
+
+def _finisher_rule(bracket: int) -> str:
+    """How the deck should win at this bracket (MTG Agents / EDHREC deck-shape guidance)."""
+    if bracket >= 4:
+        return (
+            "2-4 compact, efficient win conditions (two-card combos are allowed at this "
+            "bracket) plus a few tutors (the Tutor section) to find them - not a pile of slow "
+            "finishers."
+        )
+    return (
+        "5-8 cards that actually close out the game through the board or the theme "
+        "(overruns, extra combats, drains, big payoffs) - not two-card combos, which this "
+        "bracket doesn't allow."
+    )
+
+
 def _gamechanger_block(
     limit: Optional[int], gamechangers: Optional[Iterable[str]], bracket: Optional[int] = None
 ) -> str:
@@ -139,6 +159,8 @@ def _compact_decklist_for_prompt(
             compact_card["usd"] = str(card.get("price"))
         if card.get("played"):
             compact_card["played"] = str(card.get("played"))
+        if card.get("roles"):
+            compact_card["roles"] = str(card.get("roles"))
         compact_cards.append(compact_card)
     return compact_cards
 
@@ -294,8 +316,12 @@ class LLMService:
         gamechanger_limit: Optional[int] = None,
         budget: Optional[float] = None,
         edhrec_themes: Optional[list[dict[str, Any]]] = None,
+        commander_jobs: Optional[Iterable[str]] = None,
     ) -> Optional[dict[str, Any]]:
         """Step 1 of a build: strategy, role counts, Scryfall theme searches, EDHREC themes.
+
+        ``commander_jobs`` are the jobs the commander's own abilities do (e.g. draw), whose
+        targets the plan should lower.
 
         A user concept is a hard requirement: the theme searches implement it, and the
         commander's other popular archetypes are listed as ``avoid_queries`` so the pool
@@ -310,6 +336,14 @@ class LLMService:
             "unlimited" if gamechanger_limit is None else f"at most {gamechanger_limit}"
         )
         concept = (user_prompt or "").strip()
+        defaults = default_targets(bracket)
+        own_jobs = [JOB_LABELS[j] for j in JOB_LABELS if j in set(commander_jobs or [])]
+        commander_line = (
+            f"- The commander itself provides {', '.join(own_jobs)} - lower those targets by "
+            "about 2 (1 for removal or protection).\n"
+            if own_jobs
+            else ""
+        )
         themes = [t for t in (edhrec_themes or []) if t.get("slug")][:40]
         themes_block = (
             "EDHREC themes players build this commander around (name [slug], decks): "
@@ -335,7 +369,8 @@ class LLMService:
             + "Plan the deck. Respond ONLY with a JSON object:\n"
             "{\n"
             '  "strategy": "<2-3 sentences: the user\'s concept as the game plan, and how it wins>",\n'
-            '  "targets": {"lands": <35-40>, "ramp": <int>, "draw": <int>, "removal": <int>, "wipe": <int>},\n'
+            '  "targets": {"lands": <35-40>, "ramp": <int>, "draw": <int>, "removal": <int>, '
+            '"wipe": <int>, "protection": <int>, "finisher": <int>, "creatures": <int>},\n'
             '  "theme_queries": ["<Scryfall search query>", "..."],\n'
             '  "avoid_queries": ["<Scryfall search query for an off-concept theme>", "..."],\n'
             '  "edhrec_themes": ["<slug of an EDHREC theme above that IS the concept>"]\n'
@@ -347,9 +382,18 @@ class LLMService:
             "the commander's other abilities only where they directly help the concept.\n"
             "- strategy: restate the concept faithfully. Do not add themes the user didn't ask "
             "for (tribal types, counters, tokens...) unless they are needed to make the concept work.\n"
-            "- targets are card counts for a 99-card deck; cards for the theme fill the rest. "
-            "Lands: at least 35 (35-38 typical). Typical: 8-12 ramp, 8-12 draw, 6-10 removal/interaction, 1-4 board wipes. "
-            "Adjust for the bracket, curve and concept.\n"
+            "- targets are card counts for a 99-card deck; cards for the theme fill the rest, "
+            "which should leave 25-35 cards for the strategy. Typical: lands 36-38 (at least 35; "
+            "28 + 2 per color + the average mana value is a good estimate, a little lower for a "
+            "very low curve with lots of cheap ramp), ramp 10-12 (more with 3+ colors or an "
+            "expensive commander), draw 8-10, removal 6-8 (targeted removal and counterspells), "
+            "wipe 2-3 (0-1 for a creature or token deck that symmetric wipes would hurt), "
+            f"protection 2-4, finisher {defaults['finisher']} - {_finisher_rule(bracket)} "
+            "creatures: how many creatures the plan wants (25-30 typical, 30-35 for tribal, "
+            "tokens or combat decks, 10-20 for spellslinger or control). Adjust for the bracket, "
+            "curve and concept. A card that does two jobs (Solemn Simulacrum: ramp and draw) "
+            "counts toward both - the server credits it twice, so give normal targets.\n"
+            f"{commander_line}"
             "- theme_queries: 2-4 Scryfall search queries, EACH of which finds cards that directly "
             "carry out the concept (or, with no concept, the commander's main plan), using "
             "Scryfall syntax such as o:\"text\" (rules text), t:type, kw:keyword, otag:tag, "
@@ -502,9 +546,12 @@ class LLMService:
             f"USER'S DECK CONCEPT (a hard requirement): {user_prompt or '(none)'}\n"
             f"Plan: {plan.get('strategy') or '(none)'}\n"
             f"Targets: {nonland} nonland cards - including about {targets['ramp']} ramp, "
-            f"{targets['draw']} card draw, {targets['removal']} removal/interaction, "
-            f"{targets['wipe']} board wipes, and the rest for the theme - plus "
-            f"{targets['lands']} lands in total.\n\n"
+            f"{targets['draw']} card draw, {targets['removal']} removal/counterspells, "
+            f"{targets['wipe']} board wipes, {targets.get('protection', 0)} protection and "
+            f"{targets.get('finisher', 0)} finishers, and the rest for the theme - plus "
+            f"{targets['lands']} lands in total."
+            + (f" Aim for about {targets['creatures']} creatures." if targets.get("creatures") else "")
+            + f" Keep the spells' average mana value around 2.5-{curve_cap(bracket):.1f}.\n\n"
             "Respond ONLY with a JSON object:\n"
             "{\n"
             '  "picks": {\n'
@@ -512,17 +559,33 @@ class LLMService:
             f'    "draw": [<{targets["draw"]} pool numbers>],\n'
             f'    "removal": [<{targets["removal"]} pool numbers>],\n'
             f'    "wipe": [<{targets["wipe"]} pool numbers>],\n'
-            f'    "theme": [<{targets["theme"]} pool numbers>],\n'
+            f'    "protection": [<{targets.get("protection", 0)} pool numbers>],\n'
+            f'    "finisher": [<{targets.get("finisher", 0)} pool numbers>],\n'
+            f'    "theme": [<{targets["theme"]} pool numbers, plus the slots double-duty cards save>],\n'
             '    "lands": [<nonbasic land pool numbers>]\n'
             "  },\n"
             '  "explanation": "<2-4 paragraph plain-text explanation of the deck plan>",\n'
             '  "notes": ["<optional short bullet>", "..."]\n'
             "}\n"
             "Rules:\n"
-            "- Fill each group with EXACTLY the number shown (they add up to "
-            f"{nonland} nonland cards), each list MOST IMPORTANT FIRST, using pool numbers "
-            "(e.g. 12, not \"#12\" or a name). A card goes in only one group. \"theme\" holds "
-            "the creatures, synergy pieces and win conditions that make this deck what it is.\n"
+            f"- Pick {nonland} nonland cards in total (copies of [any number] cards count), each "
+            "list MOST IMPORTANT FIRST, using pool numbers (e.g. 12, not \"#12\" or a name). A "
+            "card goes in only one group. \"theme\" holds the creatures, synergy pieces and "
+            "payoffs that make this deck what it is.\n"
+            "- Tags like [ramp+draw] or [draw+removal] list every job a card does, and the server "
+            "counts the card toward EACH of those targets. Double-duty cards are worth more: "
+            "prefer them, list each in the group of its main job, and give the slots they save "
+            "to \"theme\" (3 double-duty cards = 3 fewer role picks, 3 more theme cards). Best of "
+            "all are role cards that also carry out the concept (draw that makes tokens, removal "
+            "on a theme creature).\n"
+            "- Interaction: cheap, instant-speed removal and counterspells where possible. Board "
+            "wipes: prefer [one-sided] ones; a creature or token deck should skip [symmetric] "
+            "wipes that would kill its own board (pick fewer wipes rather than those). Protection: cards that keep the commander and the board alive "
+            "(Heroic Intervention, Lightning Greaves...).\n"
+            f"- Finishers: {_finisher_rule(bracket)}\n"
+            "- Ramp: prefer cheap ramp (2 mana or less), ramp that fixes colors in 3+ color decks, "
+            "and rocks that stay useful late. Card draw that also advances the board beats plain "
+            "draw.\n"
             "- Follow the user's concept strictly. Every \"theme\" pick must directly carry out "
             "the concept - take them from the Theme section and [on-theme] cards first. Never "
             "fill theme slots with the commander's other popular archetypes (other tribes, "
@@ -550,7 +613,9 @@ class LLMService:
             "- Nonbasic lands: pick enough color fixing for the deck's colors (more for 3+ colors), "
             "weighting colors by how many mana symbols the spells need, plus a few utility lands "
             f"that fit the plan - leaving room for basics within the {targets['lands']} lands.\n"
-            "- Keep a sensible mana curve for the bracket.\n"
+            f"- Mana curve: keep the nonland picks' average mana value around 2.5-{curve_cap(bracket):.1f}"
+            + (" - this bracket rewards a low curve and cheap interaction" if bracket >= 4 else "")
+            + ". The server adds lands for a higher curve, at the cost of theme slots.\n"
             + (
                 "- Stay within the HARD BUDGET above: add up the prices of your picks (basics cost "
                 "about $0.30 each) and leave a margin. Do not state a total in your notes - the "
@@ -586,6 +651,7 @@ class LLMService:
         direction: Optional[dict[str, Any]] = None,
         feedback: Optional[str] = None,
         swap_target: int = 0,
+        role_summary: str = "",
     ) -> Optional[dict[str, Any]]:
         """Ask the LLM to revise an existing decklist and explain each substitution.
 
@@ -725,6 +791,12 @@ class LLMService:
             "most of those decks run is a proven part of the plan, not generic filler - when "
             "cutting generic or off-plan cards, cut low-share and unlisted cards first, unless "
             "the request names the card.\n"
+            "- A current card's \"roles\" are the jobs it does (ramp, draw, removal, wipe, "
+            f"protection, finisher); a card with two roles counts for both. {role_summary}"
+            "Keep each role near its count unless the request asks to change it: when you cut a "
+            "card that does a job, add one that does the same job - ideally one that also fits "
+            "the plan (\"swap the generic ramp for on-theme cards\" means on-theme RAMP, not theme "
+            "cards that don't ramp). Prefer additions that do two jobs.\n"
             "- Check what an addition does to YOUR deck: don't add a board wipe that destroys "
             "your own key creatures (e.g. one that spares only tokens in a deck of nontoken "
             "creatures).\n"
@@ -851,8 +923,17 @@ class LLMService:
         end = candidate.rfind("}")
         if start == -1 or end == -1 or end <= start:
             return None
+        body = candidate[start : end + 1]
         try:
-            return json.loads(candidate[start : end + 1])
+            return json.loads(body)
+        except json.JSONDecodeError:
+            pass
+        # Models sometimes write pool numbers as bare #12 (invalid JSON) or leave a
+        # trailing comma; repair both outside strings and try once more.
+        repaired = _BARE_POOL_NUMBER_RE.sub(r"\1\2", body)
+        repaired = re.sub(r",(\s*[\]}])", r"\1", repaired)
+        try:
+            return json.loads(repaired)
         except json.JSONDecodeError:
             logger.warning("Failed to parse JSON from LLM output: %s", text[:300])
             return None

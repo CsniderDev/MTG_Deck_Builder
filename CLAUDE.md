@@ -118,6 +118,9 @@ and none imports `deck_builder`):
   plus the name resolution and feedback used by the revision retry.
 - `concept_sources.py` — matches a concept to the commander's EDHREC themes and cleans up web-research
   results (no dependencies on the other modules).
+- `deck_roles.py` — the jobs a card does, read from rules text (ramp, draw, removal, wipe, protection,
+  finisher), role-target defaults per bracket, the commander credit, the curve-based land count and the
+  deck-shape note (no dependencies on the other modules; `card_pool` and `deck_builder` use it).
 
 `revamp()` runs in stages that share a `_RevisionContext`: `_revision_context` (plan, direction, budget,
 kept/cut cards), the LLM call, `_apply_revision_swaps`, then `_finish_revision` (requested cuts, land floor,
@@ -222,6 +225,25 @@ ask the LLM to redo anything, so it can drift from what the server would produce
    protected when the model over-picks (up to `EXPLORE_KEEP` exploration picks survive), gaps filled
    from the best-ranked pool cards, game-changer limit enforced, basics added; then
    `_enforce_land_count` and `_balance_basic_lands` run as before.
+
+**Deck shape (roles, double duty, curve).** Targets follow common Commander guidance (MTG Agents'
+deck-building guide, EDHREC's "The Art of Balance"): `deck_roles.default_targets` is 37 lands, 10 ramp,
+9 draw, 7 removal, 2 wipes, 2 protection, 6 finishers and the rest (25-35) for the theme; brackets 4-5
+use 36 lands, 8 removal, 3 protection, 3 finishers, and the pool adds a tutor search. The plan may set
+every count plus a `creatures` guide (`clamp_targets` keeps at least `MIN_THEME_SLOTS` for the theme).
+Every card's jobs are read from its rules text (`card_jobs`; `PoolCard.jobs` adds the role searches
+that found it), so EDHREC and theme cards count too and a double-duty card counts for each job
+(Solemn Simulacrum = ramp + draw): `_keep_with_roles` and the gap fill count jobs, the pool shows
+`[ramp+draw]`, `[one-sided]` and `[symmetric]` tags, and the selection prompt says to give the saved
+slots to the theme. A commander that draws/ramps itself lowers those targets (`credit_commander`, by 2;
+skipped when the plan already went below the defaults). Lands follow `28 + 2 x colors + average mana
+value` (`recommended_lands`, 35-40, one fewer at bracket 4+): `assemble_deck` raises the land count when
+the picks' curve needs it, and when the curve runs above `curve_cap` (3.5, or 3.0 at bracket 4+) the
+filler prefers cards under 5 mana. Fills rank proven, on-theme, double-duty and cheap (ramp at 2 or
+less) cards first, and a deck with `CREATURE_DECK` (25) creatures gets no symmetric wipes from the
+filler. Builds and revisions end with a "Deck roles: ..." note (counts, double-duty cards, creatures,
+average mana value, roles below target). Revisions send each current card's `roles` and the deck's
+role counts and ask that a cut card be replaced by one doing the same job.
 
 The matched themes and the researched cards that made the pool are stored on the plan
 (`DeckPlan.edhrec_themes`, `research_cards`), so revisions reuse them without another web search.

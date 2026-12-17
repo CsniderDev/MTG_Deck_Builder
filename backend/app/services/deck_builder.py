@@ -45,6 +45,8 @@ from .card_pool import (
     CardPool,
     clamp_targets,
     commander_identity,
+    retheme,
+    _scale_roles_for_copies,
     fallback_theme_queries,
     is_land as _is_land,
     plan_theme_queries,
@@ -61,6 +63,15 @@ from .concept_sources import (
     merge_groups,
     research_entries,
     theme_names,
+)
+from .deck_roles import (
+    JOB_ROLES,
+    commander_jobs as _commander_jobs,
+    credit_commander,
+    deck_shape_note,
+    default_targets,
+    role_counts,
+    role_tally,
 )
 from .edhrec import EDHRecClient, EDHRecError
 from .llm import LLMService
@@ -272,6 +283,7 @@ class DeckBuilder:
         has_prompt = bool((request.prompt or "").strip())
         budget = parse_budget(request.prompt)
         banned_list, gamechangers = _rules_lists(request)
+        own_jobs = _commander_jobs(command_cards)
 
         if has_prompt and not self._llm.enabled:
             raise DeckBuilderError(
@@ -302,14 +314,23 @@ class DeckBuilder:
                     gamechanger_limit=limit,
                     budget=budget,
                     edhrec_themes=edhrec_themes,
+                    commander_jobs=own_jobs,
                 ),
                 self._research(command_zone, request.prompt),
-                prefetch_base_searches(self._scryfall, command_cards),
+                prefetch_base_searches(self._scryfall, command_cards, bracket=request.bracket),
             )
             if plan_result is None:
                 raise DeckBuilderError(self._llm_failure_message("deck plan"))
             plan = plan_result
-        targets = clamp_targets(plan.get("targets"), deck_size)
+        targets = clamp_targets(plan.get("targets"), deck_size, request.bracket)
+        # A commander that draws or ramps itself needs fewer such cards. A plan that
+        # already went below the defaults is taken to have counted the commander.
+        credited = credit_commander(
+            targets,
+            own_jobs,
+            baseline=default_targets(request.bracket) if isinstance(plan.get("targets"), dict) else None,
+        )
+        retheme(targets, deck_size)
         theme_queries = sanitize_theme_queries(plan_theme_queries(plan))
         if has_prompt and not theme_queries:
             # Never let a missing/garbled field silently drop the concept from the pool.
@@ -409,6 +430,12 @@ class DeckBuilder:
             )
             notes.extend(budget_note(budget, total, budget_swaps))
         notes.extend(_exploration_note(pool, decklist))
+        if credited:
+            notes.append(
+                f"The commander provides {', '.join(credited)} itself, so the deck runs fewer of "
+                "those cards and more for the theme."
+            )
+        notes.append(deck_shape_note(decklist, _shape_targets(decklist, targets, deck_size), request.bracket))
         response = DeckResponse(
             version=1,
             commander=_to_card(commander_card),
@@ -508,6 +535,7 @@ class DeckBuilder:
             # How much EDHREC play each current card sees, so "cut the generic cards"
             # doesn't cut the deck's proven pieces (Skullclamp in a token deck...).
             prompt_decklist = _with_play_shares(ctx.previous_payload, pool)
+        role_summary = _role_summary(prompt_decklist, ctx.command_cards, request.bracket)
 
         revamp_args = dict(
             commander=ctx.command_zone,
@@ -529,6 +557,7 @@ class DeckBuilder:
             requested_cuts=ctx.requested_cuts,
             direction=ctx.direction,
             swap_target=ctx.swap_target,
+            role_summary=role_summary,
         )
         llm_result = await self._llm.revamp_deck(**revamp_args)
         prefetched_cards: dict[str, dict[str, Any]] = {}
@@ -567,6 +596,9 @@ class DeckBuilder:
             # user's own list and is returned untouched.
             decklist, substitutions = await self._finish_revision(
                 ctx, decklist, substitutions, prefetched_cards, notes
+            )
+            notes.append(
+                deck_shape_note(decklist, _revision_targets(ctx.command_cards, request.bracket), request.bracket)
             )
         substitutions = await self._hydrate_substitutions(substitutions, prefetched_cards)
         next_version = (
@@ -1249,6 +1281,41 @@ class DeckBuilder:
         swap_cards = [card for substitution in substitutions for card in (*substitution.removed, *substitution.added)]
         await self._hydrate_cards(swap_cards, prefetched_cards)
         return substitutions
+
+
+def _shape_targets(decklist: list[MagicCard], targets: dict[str, int], deck_size: int) -> dict[str, int]:
+    """The role targets assembly actually used: extra copies of a multi-copy card
+    (Hare Apparent...) take role slots too (``_scale_roles_for_copies``)."""
+    extra = sum(
+        max(0, (card.count or 1) - 1)
+        for card in decklist
+        if card.name not in _BASIC_NAMES and not _is_land(card)
+    )
+    if not extra:
+        return targets
+    return _scale_roles_for_copies(targets, deck_size - targets["lands"], extra)
+
+
+def _revision_targets(command_cards: list[dict[str, Any]], bracket: int) -> dict[str, int]:
+    """Role targets for a deck under revision: the bracket's defaults, less what the
+    commander does itself (revisions don't keep the build's exact targets)."""
+    targets = default_targets(bracket)
+    credit_commander(targets, _commander_jobs(command_cards))
+    return targets
+
+
+def _role_summary(
+    entries: list[dict[str, Any]], command_cards: list[dict[str, Any]], bracket: int
+) -> str:
+    """"Current counts: ramp 9, ... (typical for this deck: ramp 10, ...). " for the revamp prompt."""
+    counts, _ = role_counts(
+        (set(str(e.get("roles") or "").split("+")) - {""}, int(e.get("count") or 1)) for e in entries
+    )
+    if not counts:
+        return ""
+    targets = _revision_targets(command_cards, bracket)
+    typical = ", ".join(f"{role} {targets[role]}" for role in JOB_ROLES)
+    return f"Current counts: {role_tally(counts)} (typical for this deck: {typical}). "
 
 
 def _exploration_note(pool: CardPool, decklist: list[MagicCard]) -> list[str]:
