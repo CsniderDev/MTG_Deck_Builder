@@ -30,6 +30,13 @@ from app.services.card_pool import CardPool, build_card_pool
         ("no budget, go wild ($500 cards are fine)", None),
         ("", None),
         ("$5 deck", None),  # can't buy 99 cards for $5
+        # A new amount after "drop/lower the budget" is a new cap, not a removal.
+        ("drop the budget to around 300 dollars", 300.0),
+        ("Drop the budget to around $300", 300.0),
+        ("lower the budget to 300", 300.0),
+        ("reduce the budget down to about 250", 250.0),
+        ("bring the total down to 300", 300.0),
+        ("drop the budget", None),
     ],
 )
 def test_parse_budget(text, expected):
@@ -40,6 +47,9 @@ def test_removes_budget_and_instructions():
     assert removes_budget("ignore the budget and make it stronger")
     assert removes_budget("budget doesn't matter anymore")
     assert not removes_budget("stay on budget")
+    assert removes_budget("drop the budget") and removes_budget("remove the budget please")
+    assert not removes_budget("drop the budget to around 300 dollars")
+    assert not removes_budget("lower the budget down to $250")
     assert budget_instructions(None) == ""
     over = budget_instructions(100, current_total=120)
     assert "HARD BUDGET" in over and "$20.00 OVER budget" in over

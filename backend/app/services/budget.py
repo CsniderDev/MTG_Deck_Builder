@@ -40,10 +40,18 @@ _PATTERNS = [
         + r"\s*(?:budget|total|deck)",
         re.IGNORECASE,
     ),  # under 100 budget
+    re.compile(
+        r"\b(?:budget|price|cost|total)\s+(?:down\s+)?to\s+(?:around\s+|about\s+|roughly\s+|under\s+|"
+        r"below\s+|at\s+most\s+)?\$?\s*" + _NUMBER,
+        re.IGNORECASE,
+    ),  # lower the budget to 300, drop the price down to about 250
 ]
+# An amount right after "budget" makes "drop the budget to $300" a new cap, not a removal.
+_NEW_AMOUNT = r"(?!\s+(?:down\s+)?(?:to|under|below|at|around|about|of)\b)"
 _NO_BUDGET = re.compile(
     r"\b(?:no|without|ignore|ignoring|drop|remove|lift|forget|unlimited|any)\s+(?:the\s+|a\s+)?budget\b"
-    r"|\bbudget\s+(?:doesn'?t|does\s+not|no\s+longer)\s+matters?\b",
+    + _NEW_AMOUNT
+    + r"|\bbudget\s+(?:doesn'?t|does\s+not|no\s+longer)\s+matters?\b",
     re.IGNORECASE,
 )
 

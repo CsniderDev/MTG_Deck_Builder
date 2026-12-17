@@ -950,6 +950,26 @@ async def test_revamp_gets_an_over_budget_deck_under_a_new_budget_with_visible_s
 
 
 @pytest.mark.asyncio
+async def test_revamp_lowers_an_existing_budget_when_asked_to_drop_it_to_an_amount():
+    from app.models.schemas import DeckPlan
+    from app.services.budget import deck_total
+
+    previous = _priced_deck([MagicCard(name="Pricey Ramp", count=1, category="Ramp")])
+    builder = DeckBuilder(_PricedScryfall(), _StubEDHRec(), _StubLLM({"explanation": "x", "substitutions": []}))
+    result = await builder.revamp(
+        RevampDeckRequest(
+            commander="Atraxa",
+            bracket=3,
+            previous_decklist=previous,
+            change_request="drop the budget to around 25 dollars",
+            plan=DeckPlan(strategy="Clones.", budget=600.0),
+        )
+    )
+    assert result.plan.budget == 25.0
+    assert deck_total(result.decklist) <= 25.0
+
+
+@pytest.mark.asyncio
 async def test_revamp_can_lift_the_budget():
     from app.models.schemas import DeckPlan
 
