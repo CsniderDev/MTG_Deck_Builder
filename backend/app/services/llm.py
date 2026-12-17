@@ -137,6 +137,8 @@ def _compact_decklist_for_prompt(
             compact_card["category"] = str(category)
         if include_prices and card.get("price"):
             compact_card["usd"] = str(card.get("price"))
+        if card.get("played"):
+            compact_card["played"] = str(card.get("played"))
         compact_cards.append(compact_card)
     return compact_cards
 
@@ -461,7 +463,9 @@ class LLMService:
             "No color, format, legality or ordering filters - the server adds those.\n"
             "- avoid_queries: the kept-out themes that still don't fit, with any the request "
             "now wants removed from the list (0-3 queries).\n"
-            "- swap_target: about 8-15 for a subtheme, 20-35 for a new plan, 0 for \"none\".\n"
+            "- swap_target: how many swaps the request needs, whatever \"change\" is: about 1 per "
+            "card it names, 3-6 for \"more X\" / \"less X\", 8-15 for \"more cohesive\", \"improve "
+            "it\" or \"replace the generic/off-theme cards\", 8-15 for a subtheme, 20-35 for a new plan.\n"
         )
         return await self._generate_json(prompt)
 
@@ -581,14 +585,16 @@ class LLMService:
         requested_cuts: Optional[Iterable[str]] = None,
         direction: Optional[dict[str, Any]] = None,
         feedback: Optional[str] = None,
+        swap_target: int = 0,
     ) -> Optional[dict[str, Any]]:
         """Ask the LLM to revise an existing decklist and explain each substitution.
 
         The user's change request comes first; the deck's recorded game plan decides what
         to add where the request doesn't say. ``direction`` is set when a planning step
         found that the request adds a subtheme or a new plan (keys ``change``,
-        ``strategy``, ``swap_target``). ``feedback`` describes why a previous attempt
-        changed nothing, for the one retry.
+        ``strategy``, ``swap_target``). ``swap_target`` is how many swaps the request
+        needs (``revision_rules._swap_target``). ``feedback`` describes why a previous
+        attempt changed too little, for the one retry.
         """
         if self._provider is None:
             return None
@@ -607,9 +613,10 @@ class LLMService:
             else ""
         )
         change = (direction or {}).get("change")
+        theme_change = change in ("subtheme", "new_plan")
         direction_line = ""
         if change in ("subtheme", "new_plan"):
-            swap_target = int((direction or {}).get("swap_target") or 0)
+            swap_target = max(swap_target, int((direction or {}).get("swap_target") or 0))
             if change == "subtheme":
                 size = f"about {swap_target or 10}"
                 what = (
@@ -622,15 +629,23 @@ class LLMService:
                     "CHANGES THE DECK'S GAME PLAN. The plan below replaces the old one: cut the "
                     "cards that only served the old plan"
                 )
+            if swap_target > 1:
+                size = f"about {swap_target}"
             direction_line = (
                 f"THIS REQUEST {what}. Make {size} swaps so the change is really there - a "
                 "token gesture of one or two cards is not enough. Take most additions from the "
                 "candidates listed below.\n"
             )
+        elif swap_target > 1:
+            direction_line = (
+                f"THIS REQUEST NEEDS ABOUT {swap_target} SWAPS - make at least {swap_target}. "
+                "Go through the whole current decklist and find every card the request applies "
+                "to; two or three token changes are not enough.\n"
+            )
         plan_rule = (
             "- The change request changes the theme, so follow the UPDATED game plan; the old "
             "plan and the original concept apply only where they don't conflict with it.\n"
-            if direction_line
+            if theme_change
             else "- Keep the game plan itself unless the request clearly asks to change it (e.g. "
             "\"switch to...\", \"make it a ... deck instead\", \"add a ... subtheme\") - but "
             "cutting cards, even theme cards, is always allowed when the request asks for it.\n"
@@ -687,10 +702,10 @@ class LLMService:
             f"{requested_line}\n"
             + (
                 f"UPDATED GAME PLAN (from this change request - follow it): {plan_line}\n"
-                if direction_line
+                if theme_change
                 else f"Deck's game plan (guides what you add where the request doesn't say): {plan_line}\n"
             )
-            + f"Deck concept{' (as updated by this request)' if direction_line else ''}: "
+            + f"Deck concept{' (as updated by this request)' if theme_change else ''}: "
             f"{user_prompt or '(none)'}\n"
             f"{avoid_line}"
             f"{locked_line}"
@@ -705,6 +720,14 @@ class LLMService:
             "\"tighten it up\", \"improve the deck\") mean: find the weakest, least on-plan cards - "
             "off-theme goodstuff, cards that don't work with the commander or the plan, clunky or "
             "outclassed cards - and replace them with cards that fit. That is usually 8-15 swaps.\n"
+            "- A current card's \"played\" value is the share of EDHREC decks of this commander "
+            "built around this theme (\"theme\") and of all its decks (\"edh\") that run it. A card "
+            "most of those decks run is a proven part of the plan, not generic filler - when "
+            "cutting generic or off-plan cards, cut low-share and unlisted cards first, unless "
+            "the request names the card.\n"
+            "- Check what an addition does to YOUR deck: don't add a board wipe that destroys "
+            "your own key creatures (e.g. one that spares only tokens in a deck of nontoken "
+            "creatures).\n"
             "- Use the game plan to decide WHAT to add where the request doesn't say: prefer cards "
             "that do the requested job AND fit the plan. When the request doesn't say what to "
             "cut, cut the least on-plan, weakest cards first.\n"

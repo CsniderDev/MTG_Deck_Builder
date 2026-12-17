@@ -62,6 +62,52 @@ def _wants_direction_change(text: str) -> bool:
     return bool(_DIRECTION_WORDS.search(text or ""))
 
 
+# Requests about the deck's overall quality or cohesion: they need a real round of swaps
+# (the model tends to answer them with two or three), and so do requests that target a
+# whole group of cards ("the generic ramp", "every card that doesn't...").
+_QUALITY_WORDS = re.compile(
+    r"\b(cohesi\w*|cohere\w*|tighten\w*|streamlin\w*|optimi[sz]\w*|improv\w*|upgrad\w*|"
+    r"tun(?:e|ing)\b|better|stronger|weak\w*|clunky|refin\w*|polish\w*|clean (?:it |this )?up|"
+    r"synerg\w*|more focused|on-?theme|off-?theme)",
+    re.I,
+)
+_GROUP_WORDS = re.compile(
+    r"\b(generic|all (?:the|of the|my)|every|any (?:card|of the)|cards? that (?:don'?t|do not|doesn'?t)|"
+    r"the rest|staples|filler|goodstuff|good stuff)\b",
+    re.I,
+)
+QUALITY_SWAP_TARGET = 8
+GROUP_SWAP_TARGET = 5
+MAX_SWAP_TARGET = 40
+
+
+def _swap_target(
+    change_request: str,
+    requested_cuts: list[str],
+    direction: Optional[dict[str, Any]] = None,
+    planner: Any = None,
+) -> int:
+    """How many swaps a revision should make, so a vague request still changes the deck.
+
+    The largest of: the theme-change plan's target, the planning step's own estimate
+    (kept even when it found no theme change), one per card the request cuts, and a floor
+    for quality/cohesion wording or requests aimed at a group of cards.
+    """
+    estimates = [1, len(requested_cuts)]
+    if direction:
+        estimates.append(int(direction.get("swap_target") or 0))
+    if isinstance(planner, dict):
+        try:
+            estimates.append(int(planner.get("swap_target") or 0))
+        except (TypeError, ValueError):
+            pass
+    if _QUALITY_WORDS.search(change_request or ""):
+        estimates.append(QUALITY_SWAP_TARGET)
+    if _GROUP_WORDS.search(change_request or ""):
+        estimates.append(GROUP_SWAP_TARGET)
+    return max(1, min(MAX_SWAP_TARGET, max(estimates)))
+
+
 def _parse_direction(raw: Any, change_request: str) -> Optional[dict[str, Any]]:
     """The planning step's answer when it adds a subtheme or a new plan, else None."""
     if not isinstance(raw, dict):

@@ -361,3 +361,25 @@ def test_revamp_prompt_puts_the_change_request_first(monkeypatch):
     assert prompt.index("USER'S CHANGE REQUEST") < prompt.index("Deck's game plan")
     assert "more cohesive" in prompt and "8-15 swaps" in prompt
     assert "DID NOT CHANGE THE DECK" in prompt and "request_analysis" in prompt
+
+
+def test_swap_target_for_vague_and_group_requests():
+    from app.services.revision_rules import _swap_target
+
+    assert _swap_target("cut Sol Ring", ["Sol Ring"]) == 1
+    assert _swap_target("make the deck more cohesive", []) == 8
+    assert _swap_target("swap the generic ramp for token cards", []) == 5
+    assert _swap_target("cut A and B", ["A", "B"]) == 2
+    assert _swap_target("more removal", [], planner={"change": "none", "swap_target": 5}) == 5
+    assert _swap_target("switch to elves", [], direction={"swap_target": 25}) == 25
+
+
+@pytest.mark.asyncio
+async def test_current_cards_carry_their_edhrec_play_share():
+    from app.services.card_pool import with_play_shares
+    from app.services.llm import _compact_decklist_for_prompt
+
+    pool = await _baylen_pool()
+    entries = with_play_shares([{"name": "Hare Apparent", "count": 18}, {"name": "Unknown", "count": 1}], pool)
+    compact = _compact_decklist_for_prompt(entries)
+    assert compact[0]["played"] == "theme 92%" and "played" not in compact[1]

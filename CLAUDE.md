@@ -280,12 +280,16 @@ with no plan adopt the one the first revision infers.
 everything it asks"); the game plan only guides what to add where the request is silent, and cutting
 theme cards is allowed when asked. Vague quality requests ("more cohesive", "feels weak") mean 8-15
 swaps of the weakest, least on-plan cards. The model fills `request_analysis` (asks, cuts,
-swap_count) before its swaps. Candidates (`render_revision_candidates`) always include on-theme,
+swap_count) before its swaps. Every revision has a swap target (`revision_rules._swap_target`: the
+planner's estimate even when the theme doesn't change, one per named cut, a floor of 8 for quality
+wording and 5 for group wording like "the generic ramp"), stated in the prompt ("make at least N").
+Each current card is sent with its EDHREC `played` share (`card_pool.with_play_shares`, e.g. "theme 78%,
+edh 64%") so "cut the generic cards" doesn't cut proven pieces like Skullclamp in a token deck. Candidates (`render_revision_candidates`) always include on-theme,
 fresh (new/gem/researched), EDHREC-proven and per-role sections, so "more removal" has real options.
 Revamp uses the name-based single-call flow and drops cards that fail validation;
 `_resolve_removed_names` first maps the model's "removed" names onto the deck's spelling (front face
 of DFCs, curly quotes, case) - an unmatched removal used to silently void the swap. If the applied
-swaps changed fewer cards than needed (1, or a third of a theme change's swap target),
+swaps changed fewer than half the swap target's cards,
 `_apply_revision_with_retry` calls the model once more with `feedback` (`swaps._revision_feedback`:
 no swaps, removals not in the deck, notes from the failed attempt) and keeps the better result.
 Additional copies of multi-copy cards are allowed through `_apply_listed_swaps(multi_copy=...)`.

@@ -52,6 +52,7 @@ from .card_pool import (
     price_text,
     render_pool,
     render_revision_candidates,
+    with_play_shares as _with_play_shares,
     sanitize_theme_queries,
 )
 from .concept_sources import (
@@ -100,6 +101,7 @@ from .revision_rules import (
     _protect_locked_cards,
     _replace_blocked_additions,
     _requested_cuts,
+    _swap_target,
     _wants_direction_change,
     MAX_PLAN_QUERIES,
 )
@@ -167,6 +169,7 @@ class _RevisionContext:
     prior_cut: list[str]
     cut_block: set[str]
     requested_cuts: list[str]
+    swap_target: int = 1
     recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     theme_recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     tag_recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -492,21 +495,26 @@ class DeckBuilder:
 
         ctx = await self._revision_context(request)
         theme_candidates = ""
+        prompt_decklist = ctx.previous_payload
         if self._llm.enabled:
             # Theme cards, fresh finds, EDHREC staples and role cards, so any kind of
             # request ("more removal", "more cohesive") has real cards to choose from.
+            pool = await self._revision_pool(ctx)
             theme_candidates = render_revision_candidates(
-                await self._revision_pool(ctx),
+                pool,
                 {card.name for card in request.previous_decklist} | ctx.cut_block,
                 include_prices=ctx.budget is not None,
             )
+            # How much EDHREC play each current card sees, so "cut the generic cards"
+            # doesn't cut the deck's proven pieces (Skullclamp in a token deck...).
+            prompt_decklist = _with_play_shares(ctx.previous_payload, pool)
 
         revamp_args = dict(
             commander=ctx.command_zone,
             bracket=request.bracket,
             bracket_description=ctx.bracket_description,
             user_prompt=ctx.concept,
-            previous_decklist=ctx.previous_payload,
+            previous_decklist=prompt_decklist,
             change_request=ctx.change_request,
             gamechanger_limit=ctx.gamechanger_limit,
             gamechangers=ctx.gamechangers,
@@ -520,6 +528,7 @@ class DeckBuilder:
             cut_cards=sorted(name for name in ctx.prior_cut if name.strip().lower() in ctx.cut_block),
             requested_cuts=ctx.requested_cuts,
             direction=ctx.direction,
+            swap_target=ctx.swap_target,
         )
         llm_result = await self._llm.revamp_deck(**revamp_args)
         prefetched_cards: dict[str, dict[str, Any]] = {}
@@ -618,12 +627,13 @@ class DeckBuilder:
         applied, prefetched_cards = await self._apply_revision_swaps(ctx, llm_result)
         if not ctx.change_request.strip():
             return applied, prefetched_cards
-        swap_target = int((ctx.direction or {}).get("swap_target") or 0)
-        wanted = max(1, swap_target // 3)
+        # Retry below half the target: a "more cohesive" request answered with two swaps
+        # is as much a miss as no change at all.
+        wanted = max(1, -(-ctx.swap_target // 2))
         made = _changed_card_count(applied, ctx.previous_payload)
         if made >= wanted:
             return applied, prefetched_cards
-        feedback = _revision_feedback(llm_result, applied, ctx.previous_payload, wanted)
+        feedback = _revision_feedback(llm_result, applied, ctx.previous_payload, ctx.swap_target)
         logger.info("Revision made %d change(s) (wanted %d); retrying with feedback", made, wanted)
         retry = await self._llm.revamp_deck(**revamp_args, feedback=feedback)
         if retry is None:
@@ -668,18 +678,17 @@ class DeckBuilder:
         # A request that adds a subtheme or changes the game plan gets a planning step
         # first, so the new theme has real candidates and the old plan stops fighting it.
         direction: Optional[dict[str, Any]] = None
+        planner: Optional[dict[str, Any]] = None
         if self._llm.enabled and _wants_direction_change(change_request):
-            direction = _parse_direction(
-                await self._llm.plan_revision(
-                    commander=command_zone,
-                    concept=concept,
-                    plan_strategy=plan_strategy,
-                    theme_queries=theme_queries,
-                    avoid_queries=avoid_queries,
-                    change_request=change_request,
-                ),
-                change_request,
+            planner = await self._llm.plan_revision(
+                commander=command_zone,
+                concept=concept,
+                plan_strategy=plan_strategy,
+                theme_queries=theme_queries,
+                avoid_queries=avoid_queries,
+                change_request=change_request,
             )
+            direction = _parse_direction(planner, change_request)
         pool_queries = theme_queries
         if direction is not None:
             # The candidates offered are the NEW theme's; the old plan's cards are mostly
@@ -755,6 +764,7 @@ class DeckBuilder:
             prior_cut=prior_cut,
             cut_block=cut_block,
             requested_cuts=requested_cuts,
+            swap_target=_swap_target(change_request, requested_cuts, direction, planner),
             recommendations=recommendations,
             theme_recommendations=theme_recs,
             tag_recommendations=tag_recs,

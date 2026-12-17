@@ -699,6 +699,26 @@ def render_pool(pool: CardPool, include_prices: bool = False) -> str:
     return "\n".join(lines)
 
 
+def play_share(card: PoolCard) -> str:
+    """A card's EDHREC play shares, e.g. "theme 78%, edh 64%" ("" when unknown)."""
+    parts = []
+    if card.theme_inclusion >= 0.01:
+        parts.append(f"theme {card.theme_inclusion:.0%}")
+    if card.inclusion >= 0.01:
+        parts.append(f"edh {card.inclusion:.0%}")
+    return ", ".join(parts)
+
+
+def with_play_shares(entries: list[dict[str, Any]], pool: CardPool) -> list[dict[str, Any]]:
+    """Decklist entries with a ``played`` field from the pool's EDHREC data, where known."""
+    annotated = []
+    for entry in entries:
+        card = pool.get(str(entry.get("name") or ""))
+        share = play_share(card) if card is not None else ""
+        annotated.append({**entry, "played": share} if share else entry)
+    return annotated
+
+
 _REVISION_SECTIONS = (
     ("theme", "On-theme", 35),
     ("explore", "New releases, gems and web-researched finds", 15),
