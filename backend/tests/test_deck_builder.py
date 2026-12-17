@@ -1361,3 +1361,19 @@ async def test_revamp_falls_back_to_the_bundled_gamechanger_list():
     )
     # The frontend couldn't fetch the live list: the prompt still names the game-changers.
     assert llm.kwargs["gamechangers"] == {name.lower() for name in GAMECHANGERS}
+
+
+@pytest.mark.asyncio
+async def test_revamp_logs_how_long_each_stage_took(caplog):
+    import logging
+
+    builder = DeckBuilder(_PricedScryfall(), _StubEDHRec(), _StubLLM({"explanation": "x", "substitutions": []}))
+    with caplog.at_level(logging.INFO, logger="app.services.deck_builder"):
+        await builder.revamp(
+            RevampDeckRequest(
+                commander="Atraxa", bracket=3, previous_decklist=_priced_deck([]), change_request="more removal"
+            )
+        )
+    timing = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Revamp timing:")]
+    assert len(timing) == 1
+    assert all(stage in timing[0] for stage in ("context ", "llm ", "swaps ", "finish ", "total "))

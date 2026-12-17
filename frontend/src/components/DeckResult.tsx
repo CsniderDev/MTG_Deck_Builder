@@ -49,11 +49,11 @@ export function groupByType(cards: MagicCard[]): [string, MagicCard[]][] {
 export function buildDeckText(deck: DeckResponse): string {
   /**
    * Convert a rendered deck into a text decklist suitable for clipboard export.
-   * The command zone comes first under a "//COMMANDER" header (both partners when there
+   * The command zone comes first under a "// COMMANDER" header (ManaBox's own export format) (both partners when there
    * are two), then a blank line and the 99, so apps like ManaBox put the commander in its
    * commander slot. The app's own decklist import skips "//" lines.
    */
-  const lines: string[] = ['//COMMANDER', `1 ${deck.commander.name}`];
+  const lines: string[] = ['// COMMANDER', `1 ${deck.commander.name}`];
   if (deck.secondary_commander) {
     lines.push(`1 ${deck.secondary_commander.name}`);
   }

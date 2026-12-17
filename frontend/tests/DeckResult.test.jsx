@@ -87,18 +87,18 @@ describe('DeckResult', () => {
 
     expect(writeText).toHaveBeenCalledTimes(1);
     const text = writeText.mock.calls[0][0];
-    // The commander sits under a //COMMANDER header, then a blank line, then the 99.
-    expect(text.startsWith("//COMMANDER\n1 Atraxa, Praetors' Voice\n\n")).toBe(true);
+    // The commander sits under a // COMMANDER header (as ManaBox exports it), then a blank line, then the 99.
+    expect(text.startsWith("// COMMANDER\n1 Atraxa, Praetors' Voice\n\n")).toBe(true);
     expect(text).toContain('1 Sol Ring');
     expect(text).toContain('8 Forest');
     expect(text.match(/Atraxa/g)).toHaveLength(1);
     expect(await screen.findByRole('button', { name: /copied/i })).toBeInTheDocument();
   });
 
-  it('exports both partner commanders under the //COMMANDER header', () => {
+  it('exports both partner commanders under the // COMMANDER header', () => {
     const deck = makeDeck({ secondary_commander: { name: 'Thrasios, Triton Hero', count: 1 } });
     const text = buildDeckText(deck);
-    expect(text.startsWith("//COMMANDER\n1 Atraxa, Praetors' Voice\n1 Thrasios, Triton Hero\n\n8 Forest\n")).toBe(true);
+    expect(text.startsWith("// COMMANDER\n1 Atraxa, Praetors' Voice\n1 Thrasios, Triton Hero\n\n8 Forest\n")).toBe(true);
   });
 
   it('submits the change request through onRevamp and clears the textarea on success', async () => {

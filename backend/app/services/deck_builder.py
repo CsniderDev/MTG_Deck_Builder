@@ -269,6 +269,8 @@ class DeckBuilder:
         if cached is not None:
             return cached
 
+        started = time.monotonic()
+        stages: dict[str, float] = {}
         commander_card = await self._resolve_commander(request.commander)
         secondary_commander_card = await self._resolve_secondary_commander(
             commander_card,
@@ -297,6 +299,7 @@ class DeckBuilder:
         # EDHREC themes, while web research looks for cards for the concept.
         plan: dict[str, Any] = {}
         recommendations, edhrec_themes = await self._fetch_edhrec(commander_card["name"])
+        stages["commander+edhrec"] = time.monotonic()
         research: list[dict[str, str]] = []
         if has_prompt:
             logger.info(
@@ -322,6 +325,7 @@ class DeckBuilder:
             if plan_result is None:
                 raise DeckBuilderError(self._llm_failure_message("deck plan"))
             plan = plan_result
+            stages["plan+research"] = time.monotonic()
         targets = clamp_targets(plan.get("targets"), deck_size, request.bracket)
         # A commander that draws or ramps itself needs fewer such cards. A plan that
         # already went below the defaults is taken to have counted the commander.
@@ -366,6 +370,7 @@ class DeckBuilder:
             researched=research,
         )
         researched_names = [c.name for c in pool.cards if "researched" in c.tags]
+        stages["pool"] = time.monotonic()
 
         # Step 3 (LLM): pick from the pool by number.
         notes: list[str] = []
@@ -385,6 +390,7 @@ class DeckBuilder:
             )
             if selection is None or not isinstance(selection.get("picks"), (list, dict)):
                 raise DeckBuilderError(self._llm_failure_message("deck"))
+            stages["select"] = time.monotonic()
             picks = selection["picks"]
             strategy = str(plan.get("strategy") or "").strip()
             explanation = str(selection.get("explanation") or "").strip() or strategy or "(no explanation provided)"
@@ -436,6 +442,8 @@ class DeckBuilder:
                 "those cards and more for the theme."
             )
         notes.append(deck_shape_note(decklist, _shape_targets(decklist, targets, deck_size), request.bracket))
+        stages["assemble+finish"] = time.monotonic()
+        _log_stage_times("Build", started, stages)
         response = DeckResponse(
             version=1,
             commander=_to_card(commander_card),
@@ -520,13 +528,21 @@ class DeckBuilder:
         if cached is not None:
             return cached
 
+        started = time.monotonic()
+        stages: dict[str, float] = {}
+
+        def mark(stage: str) -> None:
+            stages[stage] = time.monotonic()
+
         ctx = await self._revision_context(request)
+        mark("context")
         theme_candidates = ""
         prompt_decklist = ctx.previous_payload
         if self._llm.enabled:
             # Theme cards, fresh finds, EDHREC staples and role cards, so any kind of
             # request ("more removal", "more cohesive") has real cards to choose from.
             pool = await self._revision_pool(ctx)
+            mark("pool")
             theme_candidates = render_revision_candidates(
                 pool,
                 {card.name for card in request.previous_decklist} | ctx.cut_block,
@@ -560,6 +576,7 @@ class DeckBuilder:
             role_summary=role_summary,
         )
         llm_result = await self._llm.revamp_deck(**revamp_args)
+        mark("llm")
         prefetched_cards: dict[str, dict[str, Any]] = {}
         if llm_result is None:
             reason = getattr(self._llm, "last_failure_reason", None)
@@ -590,6 +607,7 @@ class DeckBuilder:
                 prefetched_cards,
             )
             source = "llm"
+        mark("swaps")
         decklist = await self._hydrate_cards(decklist, prefetched_cards)
         if llm_result is not None:
             # Only adjust decks the LLM produced; a preserved (failed-revamp) deck is the
@@ -601,6 +619,8 @@ class DeckBuilder:
                 deck_shape_note(decklist, _revision_targets(ctx.command_cards, request.bracket), request.bracket)
             )
         substitutions = await self._hydrate_substitutions(substitutions, prefetched_cards)
+        mark("finish")
+        _log_stage_times("Revamp", started, stages)
         next_version = (
             request.previous_version + 1
             if _decklist_signature(decklist) != _decklist_signature(ctx.previous_normalized)
@@ -1281,6 +1301,16 @@ class DeckBuilder:
         swap_cards = [card for substitution in substitutions for card in (*substitution.removed, *substitution.added)]
         await self._hydrate_cards(swap_cards, prefetched_cards)
         return substitutions
+
+
+def _log_stage_times(what: str, started: float, stages: dict[str, float]) -> None:
+    """Log how long each stage took ("context 3.1s, pool 9.0s, ...") to find slow steps
+    on the server (e.g. Render's free tier) without a profiler."""
+    parts, previous = [], started
+    for stage, at in stages.items():
+        parts.append(f"{stage} {at - previous:.1f}s")
+        previous = at
+    logger.info("%s timing: %s; total %.1fs", what, ", ".join(parts), time.monotonic() - started)
 
 
 def _shape_targets(decklist: list[MagicCard], targets: dict[str, int], deck_size: int) -> dict[str, int]:
