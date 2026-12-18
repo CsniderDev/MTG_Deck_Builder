@@ -245,6 +245,16 @@ filler. Builds and revisions end with a "Deck roles: ..." note (counts, double-d
 average mana value, roles below target). Revisions send each current card's `roles` and the deck's
 role counts and ask that a cut card be replaced by one doing the same job.
 
+**Finishers must fit the deck.** `deck_roles.finisher_needs` reads what a finisher depends on: `needs a wide board`
+(overruns, Craterhoof, Bolas's Citadel), `needs a sacrifice engine` (Zulaport Cutthroat, Mirkwood Bats) or
+`needs heavy devotion`; the pool shows it as a tag. After the picks are trimmed, `assemble_deck` drops a
+finisher that isn't on-theme when the rest of the deck can't feed it (`_deck_feed`: fewer than `CREATURE_DECK`
+creatures plus creature-token makers, fewer than `SAC_OUTLETS_NEEDED` sacrifice outlets, or 3+ colors for
+devotion), with a "Left out finisher(s)" note, and the gap filler puts on-theme finishers first and skips unfit
+ones. The selection returns `win_conditions` (card + how it wins here); the build appends "How this deck wins:"
+for those still in the deck, plus any other finishers (`_win_conditions_text`), and the model's prose leaves
+finishers out. Without this the model picked famous generic finishers (Craterhoof in a 15-creature Saga deck).
+
 The matched themes and the researched cards that made the pool are stored on the plan
 (`DeckPlan.edhrec_themes`, `research_cards`), so revisions reuse them without another web search.
 

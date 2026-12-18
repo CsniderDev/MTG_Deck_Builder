@@ -297,3 +297,152 @@ def test_deck_note_uses_role_targets_scaled_for_extra_copies():
     scaled = _shape_targets(deck, targets, 99)
     assert scaled["removal"] < targets["removal"] and scaled["ramp"] < targets["ramp"]
     assert _shape_targets([MagicCard(name="Forest", count=30, type_line="Basic Land")], targets, 99) is targets
+
+# --- finishers that fit the deck --------------------------------------------------------------
+
+HOOF = (
+    "Flying, haste, trample. When Craterhoof Behemoth enters, creatures you control gain trample and "
+    "get +X/+X until end of turn, where X is the number of creatures you control."
+)
+ZULAPORT = (
+    "Whenever Zulaport Cutthroat or another creature you control dies, each opponent loses 1 life "
+    "and you gain 1 life."
+)
+NARCI = (
+    "Whenever you sacrifice an enchantment, draw a card. Whenever the final chapter ability of a Saga "
+    "you control resolves, each opponent loses life equal to that Saga's mana value."
+)
+
+
+def test_finisher_needs_names_what_a_finisher_depends_on():
+    from app.services.deck_roles import finisher_needs
+
+    assert finisher_needs(HOOF) == "needs a wide board"
+    assert finisher_needs(ZULAPORT) == "needs a sacrifice engine"
+    assert finisher_needs("Whenever you create or sacrifice a token, each opponent loses 1 life.") == (
+        "needs a sacrifice engine"
+    )
+    assert finisher_needs("Each opponent loses X life, where X is your devotion to black.") == "needs heavy devotion"
+    # Sacrificing an enchantment is not a creature-sacrifice engine.
+    assert finisher_needs(NARCI) is None
+    assert finisher_needs("Each opponent loses X life.") is None
+
+
+def test_pool_lines_tag_what_a_finisher_needs():
+    pool = CardPool()
+    hoof = pool.add(_card("Craterhoof Behemoth", HOOF, cost="{5}{G}{G}{G}"), role="finisher")
+    assert "needs a wide board" in _card_line(hoof)
+
+
+def _saga_pool():
+    pool = CardPool()
+    pool.add(_card("Craterhoof Behemoth", HOOF, cost="{5}{G}{G}{G}", rank=1), role="finisher")
+    pool.add(_card("Zulaport Cutthroat", ZULAPORT, cost="{1}{B}", rank=2), role="finisher")
+    pool.add(_card("Exsanguinate", "Each opponent loses X life.", "Sorcery", "{X}{B}{B}", rank=50), role="finisher")
+    narci = pool.add(_card("Narci, Fable Singer", NARCI, "Legendary Enchantment Creature", rank=900), role="finisher")
+    narci.roles.add("theme")
+    for i in range(80):
+        pool.add(_card(f"Saga {i}", type_line="Enchantment - Saga", rank=1000 + i), role="theme")
+    return pool
+
+
+def test_finisher_fill_skips_finishers_this_deck_cannot_feed():
+    targets = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
+    picks = {"theme": [f"Saga {i}" for i in range(55)]}  # no creatures at all
+    deck = assemble_deck(_saga_pool(), picks, targets, 99, {"G", "B"}, 0, [])
+    names = {c.name for c in deck}
+    # The on-theme payoff and the self-contained drain fill the gap; the overrun and the
+    # sacrifice payoff - the most played - are left out of a deck with no board.
+    assert {"Narci, Fable Singer", "Exsanguinate"} <= names
+    assert "Craterhoof Behemoth" not in names and "Zulaport Cutthroat" not in names
+
+
+def test_build_explains_how_each_finisher_wins():
+    from app.services.deck_builder import _win_conditions_text
+
+    pool = _saga_pool()
+    deck = [
+        MagicCard(name="Narci, Fable Singer", oracle_text=NARCI),
+        MagicCard(name="Exsanguinate", oracle_text="Each opponent loses X life.", type_line="Sorcery"),
+        MagicCard(name="Torment", oracle_text="Each opponent loses 3 life.", type_line="Sorcery"),
+        MagicCard(name="Saga 1", type_line="Enchantment - Saga"),
+    ]
+    raw = [
+        {"card": pool.get("Narci, Fable Singer").id, "how": "Each finished Saga drains the table."},
+        {"card": "Exsanguinate", "how": "  Late-game drain\n for lethal. "},
+        {"card": pool.get("Craterhoof Behemoth").id, "how": "Not in the deck, so not explained."},
+        {"card": 9999, "how": "Unknown pool number."},
+        "junk",
+    ]
+    assert _win_conditions_text(raw, pool, deck) == (
+        "How this deck wins:\n"
+        "Narci, Fable Singer: Each finished Saga drains the table.\n"
+        "Exsanguinate: Late-game drain for lethal.\n"
+        "Other cards here that can close out a game: Torment."
+    )
+    assert _win_conditions_text(None, pool, deck) == ""
+
+
+def test_prompts_ask_for_finishers_that_fit_the_plan(monkeypatch):
+    select = _prompt_of(
+        monkeypatch,
+        lambda svc: svc.select_cards(
+            commander={"name": "Tom Bombadil"}, bracket=3, bracket_description="Clash", user_prompt="sagas",
+            plan={}, targets=clamp_targets(None, 99, bracket=3), pool_text="#1 Card", deck_size=99,
+        ),
+    )
+    assert '"win_conditions"' in select and "win THROUGH this deck's plan" in select
+    assert "[needs a wide board]" in select
+    plan = _prompt_of(
+        monkeypatch,
+        lambda svc: svc.plan_deck(
+            commander={"name": "Tom Bombadil"}, bracket=3, bracket_description="Clash", user_prompt="sagas",
+        ),
+    )
+    assert "concretely how the deck wins" in plan
+    revamp = _prompt_of(
+        monkeypatch,
+        lambda svc: svc.revamp_deck(
+            commander={"name": "Tom Bombadil"}, bracket=3, bracket_description="Clash", user_prompt="sagas",
+            previous_decklist=[{"name": "Sol Ring", "count": 1}], change_request="add finishers",
+        ),
+    )
+    assert "A finisher you add must win through this deck's plan" in revamp
+
+
+def test_picked_finisher_the_deck_cannot_power_is_replaced():
+    targets = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
+    picks = {"finisher": ["Craterhoof Behemoth", "Exsanguinate"], "theme": [f"Saga {i}" for i in range(55)]}
+    notes = []
+    deck = assemble_deck(_saga_pool(), picks, targets, 99, {"G", "B"}, 0, notes)
+    names = {c.name for c in deck}
+    assert sum(c.count for c in deck) == 99
+    assert "Craterhoof Behemoth" not in names
+    assert {"Exsanguinate", "Narci, Fable Singer"} <= names
+    assert any("Left out finisher(s)" in n and "Craterhoof Behemoth (needs a wide board)" in n for n in notes)
+
+
+def _token_deck(outlets):
+    pool = _saga_pool()
+    for i in range(25):
+        pool.add(_card(f"Maker {i}", "Create two 1/1 green Saproling creature tokens.", "Sorcery", rank=2000 + i), role="theme")
+    for i in range(outlets):
+        pool.add(_card(f"Altar {i}", "Sacrifice a creature: Add {C}{C}.", "Artifact", "{3}", rank=3000 + i), role="theme")
+    targets = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
+    picks = {
+        "finisher": ["Craterhoof Behemoth", "Zulaport Cutthroat"],
+        "theme": [f"Maker {i}" for i in range(25)] + [f"Altar {i}" for i in range(outlets)]
+        + [f"Saga {i}" for i in range(40)],
+    }
+    notes = []
+    deck = assemble_deck(pool, picks, targets, 99, {"G", "B"}, 0, notes)
+    return {c.name for c in deck}, notes
+
+
+def test_token_deck_keeps_its_overrun_and_needs_outlets_for_sacrifice_payoffs():
+    names, notes = _token_deck(outlets=0)
+    assert "Craterhoof Behemoth" in names  # 25 creature-token makers feed an overrun
+    assert "Zulaport Cutthroat" not in names
+    assert any("Zulaport Cutthroat (needs a sacrifice engine)" in n and "0 sacrifice outlet(s)" in n for n in notes)
+    names, _ = _token_deck(outlets=2)
+    assert {"Craterhoof Behemoth", "Zulaport Cutthroat"} <= names

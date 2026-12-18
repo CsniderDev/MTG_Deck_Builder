@@ -165,6 +165,39 @@ def card_jobs(oracle_text: Optional[str], type_line: Optional[str] = "") -> set[
     return jobs
 
 
+# What a finisher needs from the rest of the deck to win. A finisher without it is a
+# famous card doing nothing (Craterhoof Behemoth in a 20-creature Saga deck).
+_NEEDS = (
+    (
+        "needs a wide board",
+        re.compile(
+            r"creatures you control (?:gain [\w ]+ and )?get \+"
+            r"|until end of turn, creatures you control (?:gain [\w ]+ and )?get \+"
+            r"|creatures you control (?:gain|have) double strike"
+            r"|for each creature you control|number of creatures you control"
+            r"|sacrifice (?:ten|seven|five|\d+) nonland permanents",
+            re.I,
+        ),
+    ),
+    (
+        "needs a sacrifice engine",
+        re.compile(
+            r"whenever [^.]*?\b(?:a|another|one or more)(?: other)?(?: nontoken)? creatures?"
+            r"(?: or artifacts?)?(?: you control)? (?:dies|die|(?:is|are) put into a graveyard)"
+            r"|whenever you (?:create or )?sacrifice (?:a |another )?(?:creature|token)",
+            re.I,
+        ),
+    ),
+    ("needs heavy devotion", re.compile(r"\bdevotion to\b", re.I)),
+)
+
+
+def finisher_needs(oracle_text: Optional[str]) -> Optional[str]:
+    """What a finisher depends on ("needs a wide board"...), or None if it wins on its own."""
+    text = _clean(oracle_text or "")
+    return next((label for label, regex in _NEEDS if regex.search(text)), None)
+
+
 def is_one_sided_wipe(oracle_text: Optional[str]) -> bool:
     """A board wipe that spares your own permanents ("creatures you don't control")."""
     text = _clean(oracle_text or "")

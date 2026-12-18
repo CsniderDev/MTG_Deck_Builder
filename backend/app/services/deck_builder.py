@@ -70,6 +70,7 @@ from .deck_roles import (
     credit_commander,
     deck_shape_note,
     default_targets,
+    jobs_of,
     role_counts,
     role_tally,
 )
@@ -375,6 +376,7 @@ class DeckBuilder:
         # Step 3 (LLM): pick from the pool by number.
         notes: list[str] = []
         picks: list[Any] = []
+        win_conditions: Any = None
         if has_prompt:
             selection = await self._llm.select_cards(
                 commander=command_zone,
@@ -392,6 +394,7 @@ class DeckBuilder:
                 raise DeckBuilderError(self._llm_failure_message("deck"))
             stages["select"] = time.monotonic()
             picks = selection["picks"]
+            win_conditions = selection.get("win_conditions")
             strategy = str(plan.get("strategy") or "").strip()
             explanation = str(selection.get("explanation") or "").strip() or strategy or "(no explanation provided)"
             extra_notes = selection.get("notes")
@@ -442,6 +445,8 @@ class DeckBuilder:
                 "those cards and more for the theme."
             )
         notes.append(deck_shape_note(decklist, _shape_targets(decklist, targets, deck_size), request.bracket))
+        if win_text := _win_conditions_text(win_conditions, pool, decklist):
+            explanation = f"{explanation}\n\n{win_text}"
         stages["assemble+finish"] = time.monotonic()
         _log_stage_times("Build", started, stages)
         response = DeckResponse(
@@ -1367,6 +1372,33 @@ def _exploration_note(pool: CardPool, decklist: list[MagicCard]) -> list[str]:
     if researched := listing("researched"):
         parts.append(describe(researched, "card(s) found by web research"))
     return [f"Beyond the usual staples: {'; '.join(parts)}."] if parts else []
+
+
+def _win_conditions_text(raw: Any, pool: CardPool, decklist: list[MagicCard]) -> str:
+    """'How this deck wins:' with the model's reason for each finisher still in the deck."""
+    if not isinstance(raw, list):
+        return ""
+    in_deck = {card.name.lower() for card in decklist}
+    lines: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        card = pool.get(entry.get("card"))
+        how = " ".join(str(entry.get("how") or "").split())[:300]
+        if card is None or not how or card.key not in in_deck or card.key in seen:
+            continue
+        seen.add(card.key)
+        lines.append(f"{card.name}: {how}")
+    # Finishers the model didn't explain (theme payoffs, or the server's replacements for
+    # finishers the deck couldn't power) are still named, so the section never hides one.
+    others = [
+        card.name for card in decklist
+        if card.name.lower() not in seen and "finisher" in jobs_of(card.model_dump())
+    ]
+    if others:
+        lines.append(f"Other cards here that can close out a game: {', '.join(others)}.")
+    return "How this deck wins:\n" + "\n".join(lines) if lines else ""
 
 
 def _heuristic_explanation(

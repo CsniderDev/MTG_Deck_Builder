@@ -368,7 +368,8 @@ class LLMService:
             + themes_block
             + "Plan the deck. Respond ONLY with a JSON object:\n"
             "{\n"
-            '  "strategy": "<2-3 sentences: the user\'s concept as the game plan, and how it wins>",\n'
+            '  "strategy": "<2-3 sentences: the user\'s concept as the game plan, and concretely '
+            'how it wins>",\n'
             '  "targets": {"lands": <35-40>, "ramp": <int>, "draw": <int>, "removal": <int>, '
             '"wipe": <int>, "protection": <int>, "finisher": <int>, "creatures": <int>},\n'
             '  "theme_queries": ["<Scryfall search query>", "..."],\n'
@@ -381,7 +382,11 @@ class LLMService:
             "plan and nothing else - even if the commander is usually built another way. Use "
             "the commander's other abilities only where they directly help the concept.\n"
             "- strategy: restate the concept faithfully. Do not add themes the user didn't ask "
-            "for (tribal types, counters, tokens...) unless they are needed to make the concept work.\n"
+            "for (tribal types, counters, tokens...) unless they are needed to make the concept work. "
+            "Say concretely how the deck wins - the board or resources it builds and what kind of "
+            "card turns that into a win (e.g. \"Sagas finishing each turn drain the table through "
+            "Narci, Fable Singer\", \"a wide rabbit board plus an overrun\") - not \"overwhelms "
+            "opponents\" or \"a commanding board state\".\n"
             "- targets are card counts for a 99-card deck; cards for the theme fill the rest, "
             "which should leave 25-35 cards for the strategy. Typical: lands 36-38 (at least 35; "
             "28 + 2 per color + the average mana value is a good estimate, a little lower for a "
@@ -564,6 +569,8 @@ class LLMService:
             f'    "theme": [<{targets["theme"]} pool numbers, plus the slots double-duty cards save>],\n'
             '    "lands": [<nonbasic land pool numbers>]\n'
             "  },\n"
+            '  "win_conditions": [{"card": <pool number of a finisher you picked>, "how": "<one '
+            'sentence: how this card wins the game in THIS deck>"}, "..."],\n'
             '  "explanation": "<2-4 paragraph plain-text explanation of the deck plan>",\n'
             '  "notes": ["<optional short bullet>", "..."]\n'
             "}\n"
@@ -582,7 +589,24 @@ class LLMService:
             "wipes: prefer [one-sided] ones; a creature or token deck should skip [symmetric] "
             "wipes that would kill its own board (pick fewer wipes rather than those). Protection: cards that keep the commander and the board alive "
             "(Heroic Intervention, Lightning Greaves...).\n"
-            f"- Finishers: {_finisher_rule(bracket)}\n"
+            f"- Finishers: {_finisher_rule(bracket)} Every finisher must win THROUGH this "
+            "deck's plan, not just be a famous finisher. Check what it needs: tags like [needs a "
+            "wide board] (overruns such as Craterhoof Behemoth, Bolas's Citadel's sacrifice) want "
+            "about 25+ creatures or a token engine; [needs a sacrifice engine] (Zulaport "
+            "Cutthroat, Mirkwood Bats) wants a steady stream of creatures or tokens to "
+            "sacrifice AND sacrifice outlets (Viscera Seer, Ashnod's Altar) - the server drops it "
+            "otherwise; [needs heavy devotion] wants a deck mostly of that color. Skip one this "
+            "deck can't feed. Prefer payoffs of the theme itself ([on-theme], Theme section): "
+            "a card that wins through the commander's or the concept's engine beats a generic "
+            "bomb, and it may count as a finisher even if it is listed elsewhere. When the pool has "
+            "them, at least half the finishers should be such theme payoffs.\n"
+            "- win_conditions: one entry per card you picked that wins games - the finishers AND "
+            "theme payoffs that drain, burn or overrun (e.g. Narci, Fable Singer in a Saga deck) - "
+            "saying concretely how it ends "
+            "the game in this deck (what it uses from the deck - Sagas, tokens, counters... - "
+            "and what it does to the opponents). If you can't say how, pick another card.\n"
+            "- explanation: the plan, engine, card flow and interaction. Leave the finishers "
+            "out of it - win_conditions explains them, and the server adds that section.\n"
             "- Ramp: prefer cheap ramp (2 mana or less), ramp that fixes colors in 3+ color decks, "
             "and rocks that stay useful late. Card draw that also advances the board beats plain "
             "draw.\n"
@@ -799,7 +823,9 @@ class LLMService:
             "cards that don't ramp). Prefer additions that do two jobs.\n"
             "- Check what an addition does to YOUR deck: don't add a board wipe that destroys "
             "your own key creatures (e.g. one that spares only tokens in a deck of nontoken "
-            "creatures).\n"
+            "creatures). A finisher you add must win through this deck's plan: an overrun "
+            "(Craterhoof Behemoth) needs a wide board, a sacrifice payoff (Zulaport Cutthroat) "
+            "needs creatures or tokens to sacrifice; the swap's explanation says how it wins here.\n"
             "- Use the game plan to decide WHAT to add where the request doesn't say: prefer cards "
             "that do the requested job AND fit the plan. When the request doesn't say what to "
             "cut, cut the least on-plan, weakest cards first.\n"
