@@ -323,6 +323,13 @@ one-by-one `get_card` recovery after `_MAX_INDIVIDUAL_RECOVERY` names: with pool
 names, per-name recovery took minutes and triggered 60s rate-limit penalties. The pool treats network
 errors (`httpx.HTTPError`) like failed searches, and EDHREC failures just leave that source empty.
 
+**Commander autocomplete is answered from memory.** At startup (`lifespan`) `ScryfallClient.start_commander_index`
+loads every commander name (`is:commander`, EDHREC order, ~3,900 names, ~23 pages, ~25s) in the background and
+refreshes it daily; `autocomplete_commanders` then matches locally (`_name_key` ignores accents, apostrophes and
+hyphens; name starts first, then most played). Before it loads, or for a name it doesn't know, it falls back to a
+live search whose results are cached. A live search per keystroke returned ~1MB and queued behind builds on the
+500ms search spacing. The input also caches answers per box and debounces 150ms.
+
 ### LLM providers
 
 `LLMService` (`backend/app/services/llm.py`) owns the prompts, retries, JSON extraction, daily call budget and

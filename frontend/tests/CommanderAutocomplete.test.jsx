@@ -55,6 +55,27 @@ describe('CommanderAutocomplete', () => {
     expect(screen.getByRole('listbox')).toBeInTheDocument();
   });
 
+  it('reuses suggestions it already fetched when the same text is typed again', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      jsonResponse({ suggestions: ["Atraxa, Praetors' Voice"] }),
+    );
+    const user = userEvent.setup();
+    render(<Wrapper />);
+    const input = screen.getByRole('combobox');
+    await user.type(input, 'atra');
+    await screen.findByText("Atraxa, Praetors' Voice");
+    const callsAfterFirstSearch = fetchSpy.mock.calls.length;
+
+    await user.clear(input);
+    await waitFor(() => expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 250)); // let the cleared text settle
+    await user.type(input, 'atra');
+
+    expect(await screen.findByText("Atraxa, Praetors' Voice")).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 250));
+    expect(fetchSpy.mock.calls.length).toBe(callsAfterFirstSearch);
+  });
+
   it('selects a suggestion by clicking it and closes the dropdown', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       jsonResponse({ suggestions: ["Atraxa, Praetors' Voice", 'Atraxa, Grand Unifier'] }),

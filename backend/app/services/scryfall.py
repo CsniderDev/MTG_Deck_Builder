@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 from typing import Any, Optional
 
 import httpx
@@ -31,6 +32,15 @@ _TRAILING_SET_CODE_RE = re.compile(
     r"\s*(?:\([A-Za-z0-9]{2,6}\)|\[[A-Za-z0-9]{2,6}\])(?=\s*[0-9]+[A-Za-z]?(?:\s*[*★☆])*\s*$)\s*"
 )
 _TRAILING_COLLECTOR_NUMBER_RE = re.compile(r"\s+[0-9]+[A-Za-z]?(?:\s*[*★☆])*\s*$")
+# Commander autocomplete answers from an in-memory list of every commander name (most
+# played first), loaded once in the background: a live search per keystroke returned
+# ~1MB of card data and queued behind deck builds on the 500ms search spacing.
+_COMMANDER_INDEX_QUERY = "is:commander"
+_COMMANDER_INDEX_MAX_PAGES = 40
+_COMMANDER_INDEX_REFRESH_SECONDS = 24 * 60 * 60
+_AUTOCOMPLETE_CACHE_SIZE = 500
+_NAME_SEPARATOR_RE = re.compile(r"[-/_]+")
+_NAME_DROP_RE = re.compile(r"[^a-z0-9 ]+")
 
 
 class ScryfallError(RuntimeError):
@@ -46,6 +56,26 @@ def _scrub_card_lookup_name(name: str) -> str:
     scrubbed = _TRAILING_SET_CODE_RE.sub(" ", (name or "")).strip()
     scrubbed = _TRAILING_COLLECTOR_NUMBER_RE.sub("", scrubbed).strip()
     return scrubbed
+
+
+def _name_key(name: str) -> str:
+    """Lowercase a name for matching: accents, apostrophes and commas dropped, hyphens as spaces."""
+    text = unicodedata.normalize("NFKD", name or "")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
+    text = _NAME_DROP_RE.sub("", _NAME_SEPARATOR_RE.sub(" ", text))
+    return " ".join(text.split())
+
+
+def _match_rank(key: str, words: list[str], phrase: str) -> Optional[int]:
+    """0 = name starts with the query, 1 = every word starts a name word, 2 = substring; None = no match."""
+    if not all(word in key for word in words):
+        return None
+    if key.startswith(phrase):
+        return 0
+    name_words = key.split()
+    if all(any(nw.startswith(word) for nw in name_words) for word in words):
+        return 1
+    return 2
 
 
 def _commander_pairing_mode(card: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
@@ -82,9 +112,21 @@ class ScryfallClient:
         self._gamechangers_cache: Optional[list[str]] = None
         self._search_cache: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         self._last_request_at: dict[str, float] = {}
+        self._commander_names: list[str] = []  # most played first
+        self._commander_keys: list[str] = []
+        self._commander_index_at: Optional[float] = None
+        self._commander_index_task: Optional[asyncio.Task[None]] = None
+        self._autocomplete_cache: dict[str, list[str]] = {}
 
     async def aclose(self) -> None:
         """Close the shared HTTP client when this instance owns it."""
+        task = self._commander_index_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._own_client:
             await self._client.aclose()
 
@@ -174,38 +216,118 @@ class ScryfallClient:
 
         return None
 
+    def start_commander_index(self) -> None:
+        """Load (or refresh, once a day) the commander-name list in the background."""
+        if self._commander_index_task and not self._commander_index_task.done():
+            return
+        fresh = (
+            self._commander_index_at is not None
+            and time.monotonic() - self._commander_index_at < _COMMANDER_INDEX_REFRESH_SECONDS
+        )
+        if not fresh:
+            self._commander_index_task = asyncio.ensure_future(self.load_commander_index())
+
+    async def load_commander_index(self) -> None:
+        """Page through every commander (most played first) and keep only the names.
+
+        A failed load keeps the previous list (if any); autocomplete falls back to a
+        live search until a load succeeds.
+        """
+        started = time.monotonic()
+        names: list[str] = []
+        seen: set[str] = set()
+        try:
+            for page in range(1, _COMMANDER_INDEX_MAX_PAGES + 1):
+                data = await self._get(
+                    "/cards/search",
+                    {"q": _COMMANDER_INDEX_QUERY, "order": "edhrec", "unique": "cards", "page": page},
+                )
+                for card in data.get("data") or []:
+                    name = card.get("name")
+                    if name and name not in seen:
+                        seen.add(name)
+                        names.append(name)
+                if not data.get("has_more"):
+                    break
+        except (ScryfallError, httpx.HTTPError) as exc:
+            self._logger.warning("Commander name list failed to load (%s); using live search.", exc)
+            return
+        if not names:
+            return
+        self._commander_names = names
+        self._commander_keys = [_name_key(name) for name in names]
+        self._commander_index_at = time.monotonic()
+        self._autocomplete_cache.clear()
+        self._logger.info(
+            "Loaded %d commander names in %.1fs.", len(names), time.monotonic() - started
+        )
+
+    def _search_commander_index(self, query: str, limit: int) -> list[str]:
+        """Match a query against the loaded names: best match kind first, then most played."""
+        phrase = _name_key(query)
+        words = phrase.split()
+        if not words:
+            return []
+        hits: list[tuple[int, int]] = []
+        for position, key in enumerate(self._commander_keys):
+            rank = _match_rank(key, words, phrase)
+            if rank is not None:
+                hits.append((rank, position))
+        hits.sort()
+        return [self._commander_names[position] for _, position in hits[:limit]]
+
     async def autocomplete_commanders(
         self, query: str, commander_only: bool = True, limit: int = 15
     ) -> list[str]:
-        """Return commander suggestions for a query using Scryfall search endpoints."""
+        """Return commander suggestions for a query.
+
+        Commander names come from the in-memory list when it has loaded; names it
+        doesn't know (a card released since it loaded) and searches made before it
+        loads go to a live Scryfall search, whose results are cached.
+        """
         query = (query or "").strip()
         if not query:
             return []
         if commander_only:
-            try:
-                data = await self._get(
-                    "/cards/search",
-                    {
-                        "q": f"is:commander name:{query}",
-                        "order": "edhrec",
-                        "unique": "cards",
-                    },
-                )
-            except ScryfallError:
-                return []
-            seen: list[str] = []
-            for card in data.get("data") or []:
-                name = card.get("name")
-                if name and name not in seen:
-                    seen.append(name)
-                    if len(seen) >= limit:
-                        break
-            return seen
+            if self._commander_names:
+                self.start_commander_index()  # refreshes a day-old list in the background
+                names = self._search_commander_index(query, limit)
+                if names:
+                    return names
+            cache_key = _name_key(query) or query.lower()
+            if cache_key in self._autocomplete_cache:
+                return self._autocomplete_cache[cache_key][:limit]
+            names = await self._live_commander_search(query, limit)
+            if names is not None:
+                if len(self._autocomplete_cache) >= _AUTOCOMPLETE_CACHE_SIZE:
+                    self._autocomplete_cache.clear()
+                self._autocomplete_cache[cache_key] = names
+            return names or []
         try:
             data = await self._get("/cards/autocomplete", {"q": query, "include_extras": "false"})
         except ScryfallError:
             return []
         return list((data.get("data") or [])[:limit])
+
+    async def _live_commander_search(self, query: str, limit: int) -> Optional[list[str]]:
+        """Search Scryfall for commanders by name; None when the search itself failed."""
+        try:
+            data = await self._get(
+                "/cards/search",
+                {"q": f"is:commander name:{query}", "order": "edhrec", "unique": "cards"},
+            )
+        except ScryfallError as exc:
+            return [] if str(exc).startswith("Not found") else None
+        except httpx.HTTPError:
+            return None
+        seen: list[str] = []
+        for card in data.get("data") or []:
+            name = card.get("name")
+            if name and name not in seen:
+                seen.append(name)
+                if len(seen) >= limit:
+                    break
+        return seen
 
     async def resolve_commander(self, name: str) -> dict[str, Any]:
         """Resolve a name to a card that can lead a Commander deck.

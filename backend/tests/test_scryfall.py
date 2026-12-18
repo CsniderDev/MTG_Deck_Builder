@@ -314,3 +314,83 @@ async def test_search_returns_empty_list_when_nothing_matches():
             assert await client.search("o:nothingmatchesthis") == []
         finally:
             await client.aclose()
+
+
+def _commander_page(names, has_more):
+    return httpx.Response(200, json={"data": [{"name": n} for n in names], "has_more": has_more})
+
+
+@pytest.mark.asyncio
+async def test_commander_index_loads_every_page_and_answers_without_scryfall():
+    pages = {
+        "1": _commander_page(["Atraxa, Praetors' Voice", "Edgar Markov", "Caesar, Legion's Emperor"], True),
+        "2": _commander_page(["Lim-Dûl the Necromancer", "Marchesa, the Black Rose"], False),
+    }
+    with respx.mock(base_url="https://api.scryfall.com") as router:
+        route = router.get("/cards/search").mock(
+            side_effect=lambda request: pages[request.url.params["page"]]
+        )
+        client = ScryfallClient()
+        try:
+            await client.load_commander_index()
+            assert route.call_count == 2
+            assert await client.autocomplete_commanders("caesar") == ["Caesar, Legion's Emperor"]
+            # Apostrophes, accents and hyphens don't have to be typed.
+            assert await client.autocomplete_commanders("legions emp") == ["Caesar, Legion's Emperor"]
+            assert await client.autocomplete_commanders("lim dul") == ["Lim-Dûl the Necromancer"]
+            assert route.call_count == 2  # no live searches
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_commander_index_ranks_name_starts_first_then_most_played():
+    with respx.mock(base_url="https://api.scryfall.com") as router:
+        router.get("/cards/search").mock(
+            return_value=_commander_page(["Edgar Markov", "Marchesa, the Black Rose", "Markov Baron"], False)
+        )
+        client = ScryfallClient()
+        try:
+            await client.load_commander_index()
+            # Names starting with the query come first, then most played first.
+            assert await client.autocomplete_commanders("mar") == [
+                "Marchesa, the Black Rose", "Markov Baron", "Edgar Markov",
+            ]
+            assert await client.autocomplete_commanders("markov") == ["Markov Baron", "Edgar Markov"]
+            assert await client.autocomplete_commanders("mar", limit=1) == ["Marchesa, the Black Rose"]
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unknown_name_falls_back_to_a_cached_live_search():
+    with respx.mock(base_url="https://api.scryfall.com") as router:
+        route = router.get("/cards/search").mock(
+            side_effect=lambda request: (
+                _commander_page(["Edgar Markov"], False)
+                if "page" in request.url.params
+                else _commander_page(["Brand New Commander"], False)
+            )
+        )
+        client = ScryfallClient()
+        try:
+            await client.load_commander_index()
+            assert await client.autocomplete_commanders("brand new") == ["Brand New Commander"]
+            assert await client.autocomplete_commanders("Brand New") == ["Brand New Commander"]
+            assert route.call_count == 2  # index page + one live search, then cached
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_index_load_keeps_live_search_working():
+    with respx.mock(base_url="https://api.scryfall.com") as router:
+        router.get("/cards/search").mock(
+            side_effect=[httpx.Response(500), _commander_page(["Atraxa, Praetors' Voice"], False)]
+        )
+        client = ScryfallClient()
+        try:
+            await client.load_commander_index()
+            assert await client.autocomplete_commanders("atra") == ["Atraxa, Praetors' Voice"]
+        finally:
+            await client.aclose()

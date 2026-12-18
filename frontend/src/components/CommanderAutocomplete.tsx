@@ -3,7 +3,8 @@ import { autocompleteCommanders } from '../api';
 import { useDebounce } from './useDebounce'; // Adjust path as necessary
 
 const MIN_QUERY = 2;
-const DEBOUNCE_MS = 250;
+const DEBOUNCE_MS = 150;
+const CACHE_LIMIT = 200;
 
 export interface CommanderAutocompleteProps {
   value: string;
@@ -33,6 +34,8 @@ export default function CommanderAutocomplete({
   const skipNextFetchRef = useRef<boolean>(false);
   // The search in flight, so clearing the input can cancel it before the debounce catches up.
   const inFlightRef = useRef<AbortController | null>(null);
+  // Answers already fetched, so backspacing or retyping a name shows them at once.
+  const cacheRef = useRef<Map<string, string[]>>(new Map());
 
   // Below the minimum query the list closes at once - a slow answer for the old text
   // must not reopen it under an empty input.
@@ -77,6 +80,17 @@ export default function CommanderAutocomplete({
       return undefined;
     }
 
+    const cacheKey = `${commanderOnly ? 'c' : 'a'}:${trimmed.toLowerCase()}`;
+    const cached = cacheRef.current.get(cacheKey);
+    if (cached) {
+      inFlightRef.current?.abort();
+      setSuggestions(cached);
+      setOpen(cached.length > 0);
+      setActiveIndex(-1);
+      setLoading(false);
+      return undefined;
+    }
+
     const controller = new AbortController();
     inFlightRef.current = controller;
     setLoading(true);
@@ -89,6 +103,8 @@ export default function CommanderAutocomplete({
         });
         if (controller.signal.aborted) return; // cancelled while the answer was on its way
 
+        if (cacheRef.current.size >= CACHE_LIMIT) cacheRef.current.clear();
+        cacheRef.current.set(cacheKey, names);
         setSuggestions(names);
         setOpen(names.length > 0);
         setActiveIndex(-1);

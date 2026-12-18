@@ -51,6 +51,8 @@ async def lifespan(app: FastAPI):
     app.state.scryfall = scryfall
     app.state.edhrec = edhrec
     app.state.llm = llm
+    # Commander autocomplete answers from this list once it loads (~30s, in the background).
+    scryfall.start_commander_index()
     try:
         yield
     finally:
