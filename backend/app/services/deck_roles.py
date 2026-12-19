@@ -371,7 +371,9 @@ def mana_value(card: Any) -> float:
         return float(cmc)
     cost = data.get("mana_cost") or ""
     if not cost and data.get("card_faces"):
-        cost = ((data["card_faces"] or [{}])[0] or {}).get("mana_cost") or ""
+        front = data["card_faces"][0] or {}
+        # Scryfall dicts, or MagicCardFace models on a decklist entry.
+        cost = (front.get("mana_cost") if isinstance(front, dict) else getattr(front, "mana_cost", "")) or ""
     total = 0.0
     for symbol in _SYMBOL_RE.findall(cost.split("//")[0]):
         if symbol.isdigit():

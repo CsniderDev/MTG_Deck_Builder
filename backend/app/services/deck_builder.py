@@ -112,17 +112,26 @@ from .revision_rules import (
     _carry_plan,
     _direction_plan,
     _force_requested_cuts,
+    _is_upgrade,
     _kept_cards,
     _mentions,
     _next_cut_cards,
     _next_plan,
     _parse_direction,
     _protect_locked_cards,
+    _QUALITY_WORDS,
     _replace_blocked_additions,
     _requested_cuts,
     _swap_target,
     _wants_direction_change,
     MAX_PLAN_QUERIES,
+)
+from .revision_upgrades import (
+    mana_base_swaps,
+    merge_chained_swaps,
+    role_floor_swaps,
+    undo_unpowered_finishers,
+    upgrade_lands,
 )
 from .swaps import (
     _apply_listed_swaps,
@@ -189,6 +198,9 @@ class _RevisionContext:
     cut_block: set[str]
     requested_cuts: list[str]
     swap_target: int = 1
+    # "Upgrade this precon to bracket 4": ~20 nonland swaps, roles filled to the bracket's
+    # targets and a mana base without lands that always enter tapped.
+    upgrade: bool = False
     recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     theme_recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     tag_recommendations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -594,6 +606,7 @@ class DeckBuilder:
             direction=ctx.direction,
             swap_target=ctx.swap_target,
             role_summary=role_summary,
+            upgrade=ctx.upgrade,
         )
         llm_result = await self._llm.revamp_deck(**revamp_args)
         mark("llm")
@@ -836,7 +849,11 @@ class DeckBuilder:
             prior_cut=prior_cut,
             cut_block=cut_block,
             requested_cuts=requested_cuts,
-            swap_target=_swap_target(change_request, requested_cuts, direction, planner),
+            swap_target=_swap_target(
+                change_request, requested_cuts, direction, planner,
+                upgrade=_is_upgrade(change_request, request.bracket),
+            ),
+            upgrade=_is_upgrade(change_request, request.bracket),
             recommendations=recommendations,
             theme_recommendations=theme_recs,
             tag_recommendations=tag_recs,
@@ -956,6 +973,11 @@ class DeckBuilder:
         decklist, substitutions = _revert_land_cutting_swaps(
             decklist, substitutions, prefetched_cards, notes
         )
+        substitutions = await self._keep_revision_shape(ctx, decklist, substitutions, excluded, notes)
+        if ctx.upgrade:
+            substitutions = merge_chained_swaps(
+                substitutions, await self._upgrade_mana_base(ctx, decklist, excluded, notes)
+            )
         just_added = {card.name for sub in substitutions for card in sub.added}
         decklist = await self._enforce_land_count(
             decklist,
@@ -979,6 +1001,77 @@ class DeckBuilder:
             )
         substitutions = _reconcile_substitutions(substitutions, ctx.previous_payload, decklist)
         return decklist, substitutions
+
+    async def _keep_revision_shape(
+        self,
+        ctx: _RevisionContext,
+        decklist: list[MagicCard],
+        substitutions: list[DeckSubstitution],
+        excluded: set[str],
+        notes: list[str],
+    ) -> list[DeckSubstitution]:
+        """The build's deck-shape rules, applied to a revision: swaps that added a
+        finisher the deck can't power are undone, then ramp, draw, removal, wipes and
+        protection are held at their floors (the bracket's targets for upgrade and
+        quality requests, else no lower than before) with role cards from the pool."""
+        if not self._llm.enabled:
+            return list(substitutions)
+        previous = await self._hydrate_cards(
+            [card.model_copy() for card in ctx.previous_normalized], {}
+        )
+        pool = await self._revision_pool(ctx)
+        substitutions = undo_unpowered_finishers(
+            decklist,
+            list(substitutions),
+            previous,
+            {c.key for c in pool.cards if "theme" in c.roles},
+            len(set(ctx.command_zone.get("color_identity") or []) & set("WUBRG")),
+            ctx.change_request,
+            notes,
+        )
+        just_added = {card.name for sub in substitutions for card in sub.added}
+        # Cards this revision took out stay out.
+        just_removed = {card.name.lower() for sub in substitutions for card in sub.removed}
+        swaps = role_floor_swaps(
+            decklist,
+            previous,
+            _revision_targets(ctx.command_cards, ctx.request.bracket),
+            pool.cards,
+            excluded | just_removed,
+            just_added | ctx.locked,
+            fill_to_target=ctx.upgrade or _QUALITY_WORDS.search(ctx.change_request) is not None,
+            change_request=ctx.change_request,
+            max_price=card_price_cap(ctx.budget),
+            notes=notes,
+            strong=ctx.gamechangers,
+        )
+        if swaps:
+            await self._hydrate_cards(
+                [sub.added[0] for sub in swaps], {c.key: c.data for c in pool.cards}
+            )
+        return substitutions + swaps
+
+    async def _upgrade_mana_base(
+        self,
+        ctx: _RevisionContext,
+        decklist: list[MagicCard],
+        excluded: set[str],
+        notes: list[str],
+    ) -> list[DeckSubstitution]:
+        """Bracket 3+ upgrades: lands that always enter tapped make way for shocks,
+        fetches, check, pain and fast lands in the deck's colors."""
+        identity = set(ctx.command_zone.get("color_identity") or []) & set("WUBRG")
+        if len(identity) < 2:
+            return []
+        ci = "".join(c for c in "WUBRG" if c in identity)
+        try:
+            results = await self._scryfall.search(f"t:land -t:basic id<={ci}", order="edhrec")
+        except (ScryfallError, httpx.HTTPError) as exc:
+            logger.warning("Mana base upgrade search failed: %s", exc)
+            return []
+        blocked = {name.lower() for name in excluded} | {c.name.lower() for c in decklist}
+        lands = upgrade_lands(results, identity, blocked, card_price_cap(ctx.budget))
+        return mana_base_swaps(decklist, lands, identity, ctx.locked, ctx.request.bracket, notes)
 
     async def _enforce_revision_budget(
         self,

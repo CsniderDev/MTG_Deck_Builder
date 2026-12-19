@@ -331,6 +331,26 @@ swaps changed fewer than half the swap target's cards,
 no swaps, removals not in the deck, notes from the failed attempt) and keeps the better result.
 Additional copies of multi-copy cards are allowed through `_apply_listed_swaps(multi_copy=...)`.
 
+**Revisions keep the build's deck-shape rules** (`services/revision_upgrades.py`, run from
+`_finish_revision` via `_keep_revision_shape`): a swap that added a finisher the deck can't power
+(`undo_unpowered_finishers`, same fuel check as builds) is undone unless the card is on-theme or named in
+the request; then `role_floor_swaps` holds ramp, draw, removal, wipes and protection at a floor - the
+bracket's targets (`_revision_targets`) for upgrade and quality requests, otherwise no lower than the deck
+was before - swapping the least-played card that does no needed job (never a locked card, a Game Changer,
+or a card this revision added; the most expensive among equals) for a pool card doing the job (on-theme
+first; one-sided wipes only in creature decks). A role the request talks about ("cut some ramp") has no floor.
+`PoolCard.jobs` reads rules text first; a role search's tag counts only when the text shows no job (Scryfall
+tags Path to Exile as ramp).
+
+**Precon upgrades.** `revision_rules._is_upgrade` (bracket 3+ and deck-level wording: "precon", "upgrade
+this deck/it", "bracket 4", "b4" - not "upgrade Sol Ring") sets `ctx.upgrade`: a swap target of
+`UPGRADE_SWAP_TARGET` (20) nonland swaps, an upgrade block in the revamp prompt (cut clunky/vanilla/slow
+cards, don't swap lands), roles filled to the bracket targets, and `_upgrade_mana_base`: lands that always
+enter tapped (`is_slow_land`: guildgates, gain lands, Evolving Wilds; not triomes or other lands with two
+basic types) are replaced by `upgrade_lands` - untapped or conditionally tapped lands for 2+ of the deck's
+colors from a Scryfall `t:land -t:basic id<=` search, most played first, within the budget's per-card cap.
+`merge_chained_swaps` folds a server fix of a card the model just added into the model's swap.
+
 Scryfall requests are spaced 500ms apart for search/named/collection endpoints (100ms for others)
 with 429 retry/backoff - bursts above that earned 16-60s penalties. `get_collection` retries a failed
 batch once, retries split/room cards ("Dusk // Dawn") in one batch by front face, and stops

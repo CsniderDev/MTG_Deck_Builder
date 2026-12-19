@@ -686,6 +686,7 @@ class LLMService:
         feedback: Optional[str] = None,
         swap_target: int = 0,
         role_summary: str = "",
+        upgrade: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Ask the LLM to revise an existing decklist and explain each substitution.
 
@@ -735,6 +736,18 @@ class LLMService:
                 f"THIS REQUEST {what}. Make {size} swaps so the change is really there - a "
                 "token gesture of one or two cards is not enough. Take most additions from the "
                 "candidates listed below.\n"
+            )
+        elif upgrade:
+            direction_line = (
+                f"THIS IS AN UPGRADE TO BRACKET {bracket} (often a preconstructed deck). Make at "
+                f"least {swap_target} NONLAND swaps, as a real precon upgrade does: cut the "
+                "weakest cards - clunky 5+ mana cards with little impact, vanilla value "
+                "creatures, slow or tapped ramp, sorcery-speed or narrow removal, filler that "
+                "doesn't serve the plan - for efficient, proven upgrades: 1-2 mana ramp, card "
+                "draw engines, cheap instant-speed interaction, protection and stronger theme "
+                "payoffs and finishers. Keep the commander's core synergy pieces. Do NOT swap "
+                "lands: the server upgrades the mana base (tapped lands become shocks, fetches "
+                "and other untapped duals).\n"
             )
         elif swap_target > 1:
             direction_line = (

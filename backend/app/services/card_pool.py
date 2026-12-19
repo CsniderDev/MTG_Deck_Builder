@@ -180,13 +180,15 @@ class PoolCard:
 
     @property
     def jobs(self) -> set[str]:
-        """Every job the card does: from the role searches that found it and its rules text.
+        """Every job the card does, read from its rules text; the role searches that found
+        it count only when the text shows no job (an unusual wording the patterns miss).
 
-        Solemn Simulacrum is {"ramp", "draw"}, so it counts toward both targets.
+        Solemn Simulacrum is {"ramp", "draw"}, so it counts toward both targets. Scryfall
+        tags Path to Exile as ramp (its controller gets a land); the text says removal.
         """
         if self._text_jobs is None:
             self._text_jobs = card_jobs(oracle_text(self.data), self.type_line)
-        return (self.roles & set(JOB_ROLES)) | self._text_jobs
+        return set(self._text_jobs) or (self.roles & set(JOB_ROLES))
 
     @property
     def mana_value(self) -> float:

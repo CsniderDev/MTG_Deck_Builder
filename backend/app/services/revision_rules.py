@@ -76,9 +76,24 @@ _GROUP_WORDS = re.compile(
     r"the rest|staples|filler|goodstuff|good stuff)\b",
     re.I,
 )
+# Upgrading a deck (a precon) to bracket 3+: online upgrade guides swap about 20 nonland
+# cards, and the mana base is upgraded on top of that (revision_upgrades).
+# Deck-level wording only: "upgrade Sol Ring to Mana Crypt" is a single swap.
+_UPGRADE_WORDS = re.compile(
+    r"\b(?:precon\w*|pre-?constructed|bracket\s*(?:[345]|three|four|five)|b[345]|high[- ]power|cedh)\b"
+    r"|\b(?:upgrad\w*|power(?:ed)? up)\s+(?:this|the|my|it|our)\b(?:\s+(?:deck|list|decklist|precon))?",
+    re.I,
+)
+UPGRADE_SWAP_TARGET = 20
+UPGRADE_MIN_BRACKET = 3
 QUALITY_SWAP_TARGET = 8
 GROUP_SWAP_TARGET = 5
 MAX_SWAP_TARGET = 40
+
+
+def _is_upgrade(change_request: str, bracket: int) -> bool:
+    """An upgrade request ("upgrade this precon", "make it bracket 4") at bracket 3 or up."""
+    return bracket >= UPGRADE_MIN_BRACKET and bool(_UPGRADE_WORDS.search(change_request or ""))
 
 
 def _swap_target(
@@ -86,6 +101,7 @@ def _swap_target(
     requested_cuts: list[str],
     direction: Optional[dict[str, Any]] = None,
     planner: Any = None,
+    upgrade: bool = False,
 ) -> int:
     """How many swaps a revision should make, so a vague request still changes the deck.
 
@@ -105,6 +121,8 @@ def _swap_target(
         estimates.append(QUALITY_SWAP_TARGET)
     if _GROUP_WORDS.search(change_request or ""):
         estimates.append(GROUP_SWAP_TARGET)
+    if upgrade:
+        estimates.append(UPGRADE_SWAP_TARGET)
     return max(1, min(MAX_SWAP_TARGET, max(estimates)))
 
 
