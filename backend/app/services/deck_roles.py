@@ -18,7 +18,8 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from typing import Any, Iterable, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Optional
 
 from ..constants import takes_extra_turn
 
@@ -165,37 +166,175 @@ def card_jobs(oracle_text: Optional[str], type_line: Optional[str] = "") -> set[
     return jobs
 
 
-# What a finisher needs from the rest of the deck to win. A finisher without it is a
-# famous card doing nothing (Craterhoof Behemoth in a 20-creature Saga deck).
-_NEEDS = (
+# What a finisher runs on, and how much of it the rest of the deck must supply. A
+# finisher without its fuel is a famous card doing nothing (Craterhoof Behemoth in a
+# 20-creature Saga deck, Simic Ascendancy with three +1/+1 counter cards).
+WIDE_BOARD = 25
+_TOKEN_MAKER_RE = re.compile(r"\bcreate\b[^.]*?(?:\d+/\d+|creature tok)", re.I)
+# "Sacrifice a creature: ..." (Viscera Seer, Ashnod's Altar).
+_SAC_OUTLET_RE = re.compile(
+    r"\bsacrifice (?:a|an|another|one or more|any number of) (?:other )?(?:nontoken )?"
+    r"(?:creature|token|artifact or creature|creature or artifact)s?(?: you control)?[^.:]{0,20}:",
+    re.I,
+)
+_COUNTER_SOURCE_RE = re.compile(r"\+1/\+1 counter", re.I)
+_LIFEGAIN_RE = re.compile(r"\byou gain (?:\d+|x|that much|life)|\bgain (?:\d+|x) life|\blifelink\b", re.I)
+
+
+@dataclass(frozen=True)
+class Fuel:
+    """Something a finisher needs from the rest of the deck."""
+
+    need: str  # shown as a pool tag: "needs Sagas"
+    what: str  # what is counted: "Sagas"
+    minimum: int = 0
+    supplies: Optional[Callable[[str, str], bool]] = None  # (rules text, type line)
+    max_colors: Optional[int] = None  # devotion: a deck of few colors
+
+
+def _front(type_line: str) -> str:
+    return (type_line or "").split("//")[0]
+
+
+def _is_board(text: str, type_line: str) -> bool:
+    return "Creature" in _front(type_line) or bool(_TOKEN_MAKER_RE.search(text))
+
+
+def _of_type(*types: str) -> Callable[[str, str], bool]:
+    return lambda text, type_line: any(t in _front(type_line) for t in types)
+
+
+WIDE = Fuel("needs a wide board", "creatures and creature-token makers", WIDE_BOARD, _is_board)
+SAC_OUTLETS = Fuel(
+    "needs a sacrifice engine", "sacrifice outlets", 2, lambda text, _t: bool(_SAC_OUTLET_RE.search(text))
+)
+DEVOTION = Fuel("needs heavy devotion", "colors", max_colors=2)
+SAGAS = Fuel("needs Sagas", "Sagas", 10, _of_type("Saga"))
+COUNTERS = Fuel(
+    "needs +1/+1 counters", "cards that put +1/+1 counters", 12,
+    lambda text, _t: bool(_COUNTER_SOURCE_RE.search(text)),
+)
+LIFEGAIN = Fuel("needs life gain", "life-gain cards", 10, lambda text, _t: bool(_LIFEGAIN_RE.search(text)))
+SPELLS = Fuel("needs instants and sorceries", "instants and sorceries", 20, _of_type("Instant", "Sorcery"))
+ENCHANTMENTS = Fuel("needs enchantments", "enchantments", 15, _of_type("Enchantment"))
+ARTIFACTS = Fuel("needs artifacts", "artifacts", 15, _of_type("Artifact"))
+CREATURES = Fuel("needs creatures", "creatures", WIDE_BOARD, _of_type("Creature"))
+
+# (pattern in the finisher's rules text, the fuels it implies), first match per fuel.
+_FUEL_RULES: tuple[tuple[re.Pattern[str], tuple[Fuel, ...]], ...] = (
     (
-        "needs a wide board",
         re.compile(
             r"creatures you control (?:gain [\w ]+ and )?get \+"
             r"|until end of turn, creatures you control (?:gain [\w ]+ and )?get \+"
             r"|creatures you control (?:gain|have) double strike"
             r"|for each creature you control|number of creatures you control"
-            r"|sacrifice (?:ten|seven|five|\d+) nonland permanents",
+            r"|sacrifice (?:ten|seven|five|\d+) nonland permanents"
+            r"|whenever (?:a|another|one or more)(?: other)?(?: nontoken)? creatures? (?:you control )?enters?",
             re.I,
         ),
+        (WIDE,),
     ),
     (
-        "needs a sacrifice engine",
         re.compile(
             r"whenever [^.]*?\b(?:a|another|one or more)(?: other)?(?: nontoken)? creatures?"
             r"(?: or artifacts?)?(?: you control)? (?:dies|die|(?:is|are) put into a graveyard)"
             r"|whenever you (?:create or )?sacrifice (?:a |another )?(?:creature|token)",
             re.I,
         ),
+        (SAC_OUTLETS, WIDE),
     ),
-    ("needs heavy devotion", re.compile(r"\bdevotion to\b", re.I)),
+    # Devotion as the size of a drain (Gray Merchant), not Thassa's Oracle's combo check.
+    (re.compile(r"(?:loses?|damage)[^.]*\bdevotion to\b|\bdevotion to\b[^.]*(?:loses?|damage)", re.I), (DEVOTION,)),
+    (re.compile(r"\bsagas?\b|\bfinal chapter\b|\blore counters?\b", re.I), (SAGAS,)),
+    (re.compile(r"\+1/\+1 counters? (?:is|are) put on|whenever [^.]*\+1/\+1 counters?", re.I), (COUNTERS,)),
+    (re.compile(r"whenever you gain life", re.I), (LIFEGAIN,)),
+    (re.compile(r"whenever you cast [^.]*?\b(?:instant|sorcery)\b", re.I), (SPELLS,)),
+    (
+        re.compile(
+            r"whenever you cast [^.]*?\benchantment spell|whenever (?:an?|another) enchantment"
+            r"(?: you control)? enters|\bconstellation\b",
+            re.I,
+        ),
+        (ENCHANTMENTS,),
+    ),
+    (
+        re.compile(
+            r"whenever you cast [^.]*?\bartifact spell|whenever (?:an?|another|one or more)(?: other)?"
+            r"(?: nontoken)? artifacts?(?: you control)? enters?",
+            re.I,
+        ),
+        (ARTIFACTS,),
+    ),
+    (re.compile(r"whenever you cast [^.]*?\bcreature spell", re.I), (CREATURES,)),
 )
 
 
-def finisher_needs(oracle_text: Optional[str]) -> Optional[str]:
-    """What a finisher depends on ("needs a wide board"...), or None if it wins on its own."""
+def finisher_fuels(oracle_text: Optional[str]) -> list[Fuel]:
+    """What a finisher runs on (Sagas, a wide board...); empty if it wins on its own."""
     text = _clean(oracle_text or "")
-    return next((label for label, regex in _NEEDS if regex.search(text)), None)
+    fuels: list[Fuel] = []
+    for regex, implied in _FUEL_RULES:
+        if regex.search(text):
+            fuels.extend(f for f in implied if f not in fuels)
+    return fuels
+
+
+def finisher_needs(oracle_text: Optional[str]) -> Optional[str]:
+    """The main thing a finisher depends on ("needs a wide board"...), or None."""
+    fuels = finisher_fuels(oracle_text)
+    return fuels[0].need if fuels else None
+
+
+DeckEntry = tuple[str, str, int]  # (rules text, type line, copies)
+
+
+def deck_entries(cards: Iterable[Any]) -> list[DeckEntry]:
+    """(rules text, type line, copies) for decklist entries (MagicCard or dicts)."""
+    entries: list[DeckEntry] = []
+    for card in cards:
+        data = card if isinstance(card, dict) else card.model_dump()
+        entries.append((card_text(data), data.get("type_line") or "", int(data.get("count") or 1)))
+    return entries
+
+
+def fuel_report(fuels: Iterable[Fuel], deck: list[DeckEntry], colors: int) -> tuple[bool, list[str]]:
+    """Whether the deck supplies every fuel, and the counts as facts ("24 Sagas")."""
+    ok = True
+    facts: list[str] = []
+    for fuel in fuels:
+        if fuel.max_colors is not None:
+            fits = colors <= fuel.max_colors
+            facts.append(f"{colors} color(s)" + ("" if fits else f" (wants {fuel.max_colors} or fewer)"))
+            ok = ok and fits
+            continue
+        count = sum(n for text, type_line, n in deck if fuel.supplies and fuel.supplies(text, type_line))
+        fits = count >= fuel.minimum
+        facts.append(f"{count} {fuel.what}" + ("" if fits else f" ({fuel.minimum}+ needed)"))
+        ok = ok and fits
+    return ok, facts
+
+
+_SENTENCE_RE = re.compile(r"(?<=[.!])\s+|\n+| // ")
+
+
+def winning_clause(oracle_text: Optional[str]) -> str:
+    """The sentence of a card's rules text that wins or deals the damage ("" if none)."""
+    text = _REMINDER_RE.sub("", oracle_text or "")
+    for sentence in _SENTENCE_RE.split(text):
+        sentence = " ".join(sentence.split())
+        if sentence and (
+            any(regex.search(sentence) for regex in _FINISHER_RES) or takes_extra_turn(sentence)
+        ):
+            return sentence if len(sentence) <= 220 else sentence[:217].rstrip() + "..."
+    return ""
+
+
+# Words that describe a win without saying how it happens.
+VAGUE_WIN_RE = re.compile(
+    r"\b(?:overwhelm\w*|massive|unstoppable|dominat\w*|relentless|crush\w*|explosive|"
+    r"steamroll\w*|commanding|avalanche|sheer|insurmountable|take over|grind\w* (?:down|out))\b",
+    re.I,
+)
 
 
 def is_one_sided_wipe(oracle_text: Optional[str]) -> bool:

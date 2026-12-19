@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
@@ -69,8 +70,14 @@ from .deck_roles import (
     commander_jobs as _commander_jobs,
     credit_commander,
     deck_shape_note,
+    VAGUE_WIN_RE,
+    card_text,
+    deck_entries,
     default_targets,
+    finisher_fuels,
+    fuel_report,
     jobs_of,
+    winning_clause,
     role_counts,
     role_tally,
 )
@@ -377,6 +384,7 @@ class DeckBuilder:
         notes: list[str] = []
         picks: list[Any] = []
         win_conditions: Any = None
+        win_summary = ""
         if has_prompt:
             selection = await self._llm.select_cards(
                 commander=command_zone,
@@ -395,6 +403,7 @@ class DeckBuilder:
             stages["select"] = time.monotonic()
             picks = selection["picks"]
             win_conditions = selection.get("win_conditions")
+            win_summary = str(selection.get("win_summary") or "")
             strategy = str(plan.get("strategy") or "").strip()
             explanation = str(selection.get("explanation") or "").strip() or strategy or "(no explanation provided)"
             extra_notes = selection.get("notes")
@@ -445,7 +454,13 @@ class DeckBuilder:
                 "those cards and more for the theme."
             )
         notes.append(deck_shape_note(decklist, _shape_targets(decklist, targets, deck_size), request.bracket))
-        if win_text := _win_conditions_text(win_conditions, pool, decklist):
+        win_text, win_names = "", []
+        if has_prompt:
+            win_text, win_names, win_notes = _win_conditions_text(
+                win_conditions, pool, decklist, len(identity & set("WUBRG"))
+            )
+            notes.extend(win_notes)
+        if win_text:
             explanation = f"{explanation}\n\n{win_text}"
         stages["assemble+finish"] = time.monotonic()
         _log_stage_times("Build", started, stages)
@@ -463,7 +478,7 @@ class DeckBuilder:
             source=source,
             plan=(
                 DeckPlan(
-                    strategy=str(plan.get("strategy") or "")[:2000],
+                    strategy=_concrete_strategy(str(plan.get("strategy") or ""), win_summary, win_names)[:2000],
                     theme_queries=theme_queries,
                     budget=budget,
                     avoid_queries=avoid_queries,
@@ -1374,31 +1389,90 @@ def _exploration_note(pool: CardPool, decklist: list[MagicCard]) -> list[str]:
     return [f"Beyond the usual staples: {'; '.join(parts)}."] if parts else []
 
 
-def _win_conditions_text(raw: Any, pool: CardPool, decklist: list[MagicCard]) -> str:
-    """'How this deck wins:' with the model's reason for each finisher still in the deck."""
-    if not isinstance(raw, list):
-        return ""
-    in_deck = {card.name.lower() for card in decklist}
+def _win_conditions_text(
+    raw: Any, pool: CardPool, decklist: list[MagicCard], colors: int
+) -> tuple[str, list[str], list[str]]:
+    """'How this deck wins:' - only finishers the deck can actually power, each with a reason.
+
+    A finisher counts when the rest of the deck supplies what it runs on (Sagas for
+    Narci, +1/+1 counters for Simic Ascendancy...); its line gives the model's reason,
+    or the card's own winning rules text when that reason is missing or vague
+    ("overwhelms opponents"), plus the deck's count of its fuel. Returns the text, the
+    win conditions' names and notes on finishers that didn't qualify.
+    """
+    reasons: dict[str, str] = {}
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            card = pool.get(entry.get("card"))
+            how = " ".join(str(entry.get("how") or "").split())[:300]
+            if card is not None and how and card.key not in reasons:
+                reasons[card.key] = how
     lines: list[str] = []
-    seen: set[str] = set()
-    for entry in raw:
-        if not isinstance(entry, dict):
+    names: list[str] = []
+    unpowered: list[str] = []
+    entries = deck_entries(decklist)
+    for index, card in enumerate(decklist):
+        data = card.model_dump()
+        key = card.name.lower()
+        if key not in reasons and "finisher" not in jobs_of(data):
             continue
-        card = pool.get(entry.get("card"))
-        how = " ".join(str(entry.get("how") or "").split())[:300]
-        if card is None or not how or card.key not in in_deck or card.key in seen:
+        text = card_text(data)
+        others = entries[:index] + entries[index + 1:]
+        fits, facts = fuel_report(finisher_fuels(text), others, colors)
+        if not fits:
+            unpowered.append(f"{card.name} ({', '.join(facts)})")
             continue
-        seen.add(card.key)
-        lines.append(f"{card.name}: {how}")
-    # Finishers the model didn't explain (theme payoffs, or the server's replacements for
-    # finishers the deck couldn't power) are still named, so the section never hides one.
-    others = [
-        card.name for card in decklist
-        if card.name.lower() not in seen and "finisher" in jobs_of(card.model_dump())
+        clause = winning_clause(text)
+        how = reasons.get(key, "")
+        if not how or VAGUE_WIN_RE.search(how):
+            how = f'its rules text: "{clause}"' if clause else ""
+        if not how:
+            continue
+        line = f"{card.name}: {how}" + ("" if how.endswith((".", "!", '"')) else ".")
+        if facts:
+            line += f" This deck has {', '.join(facts)} to power it."
+        lines.append(line)
+        names.append(card.name)
+    notes = (
+        [
+            "Not counted as win conditions - the deck doesn't supply what they need: "
+            + "; ".join(unpowered) + "."
+        ]
+        if unpowered
+        else []
+    )
+    if not lines:
+        return "", [], notes
+    return "How this deck wins:\n" + "\n".join(lines), names, notes
+
+
+_SENTENCES_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _concrete_strategy(strategy: str, win_summary: str, win_names: list[str]) -> str:
+    """Replace a vague "wins by overwhelming opponents" sentence with the real win.
+
+    Uses the model's win summary when it names one of the deck's win conditions and
+    isn't vague itself, otherwise names the win conditions.
+    """
+    strategy = " ".join(strategy.split())
+    if not win_names:
+        return strategy
+    summary = " ".join(win_summary.split())
+    named = any(name.lower() in summary.lower() or name.split(",")[0].lower() in summary.lower() for name in win_names)
+    if not (summary and named and not VAGUE_WIN_RE.search(summary)):
+        listed = ", ".join(win_names[:-1]) + (" and " if len(win_names) > 1 else "") + win_names[-1]
+        summary = f"It wins with {listed} (see How this deck wins)."
+    sentences = _SENTENCES_RE.split(strategy) if strategy else []
+    kept = [
+        sentence for sentence in sentences
+        if not (re.search(r"\bwin", sentence, re.I) and VAGUE_WIN_RE.search(sentence))
     ]
-    if others:
-        lines.append(f"Other cards here that can close out a game: {', '.join(others)}.")
-    return "How this deck wins:\n" + "\n".join(lines) if lines else ""
+    if len(kept) == len(sentences) and not VAGUE_WIN_RE.search(strategy):
+        return strategy  # already concrete
+    return " ".join(kept + [summary])
 
 
 def _heuristic_explanation(

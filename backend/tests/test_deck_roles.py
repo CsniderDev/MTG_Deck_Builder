@@ -310,34 +310,70 @@ ZULAPORT = (
 )
 NARCI = (
     "Whenever you sacrifice an enchantment, draw a card. Whenever the final chapter ability of a Saga "
-    "you control resolves, each opponent loses life equal to that Saga's mana value."
+    "you control resolves, each opponent loses X life and you gain X life, where X is that Saga's mana value."
+)
+ASCENDANCY = (
+    "Whenever one or more +1/+1 counters are put on a creature you control, put that many growth "
+    "counters on Simic Ascendancy. At the beginning of your upkeep, if Simic Ascendancy has twenty or "
+    "more growth counters on it, you win the game."
 )
 
 
-def test_finisher_needs_names_what_a_finisher_depends_on():
-    from app.services.deck_roles import finisher_needs
+def test_finisher_fuels_name_what_a_finisher_runs_on():
+    from app.services.deck_roles import finisher_fuels, finisher_needs
+
+    def whats(text):
+        return [fuel.what for fuel in finisher_fuels(text)]
 
     assert finisher_needs(HOOF) == "needs a wide board"
-    assert finisher_needs(ZULAPORT) == "needs a sacrifice engine"
+    assert whats(ZULAPORT) == ["sacrifice outlets", "creatures and creature-token makers"]
     assert finisher_needs("Whenever you create or sacrifice a token, each opponent loses 1 life.") == (
         "needs a sacrifice engine"
     )
     assert finisher_needs("Each opponent loses X life, where X is your devotion to black.") == "needs heavy devotion"
-    # Sacrificing an enchantment is not a creature-sacrifice engine.
-    assert finisher_needs(NARCI) is None
-    assert finisher_needs("Each opponent loses X life.") is None
+    # Sacrificing an enchantment is not a creature-sacrifice engine; Narci runs on Sagas.
+    assert whats(NARCI) == ["Sagas"]
+    assert whats(ASCENDANCY) == ["cards that put +1/+1 counters"]
+    assert whats("Whenever you cast an instant or sorcery spell, this deals 1 damage to each opponent.") == [
+        "instants and sorceries"
+    ]
+    # Thassa's Oracle checks devotion for a combo, not as the size of a drain.
+    assert whats(
+        "When this enters, look at the top X cards of your library, where X is your devotion to blue. "
+        "If X is greater than or equal to the number of cards in your library, you win the game."
+    ) == []
+    assert whats("Each opponent loses X life.") == []
 
 
-def test_pool_lines_tag_what_a_finisher_needs():
+def test_fuel_report_counts_the_deck_and_says_what_is_missing():
+    from app.services.deck_roles import COUNTERS, SAGAS, fuel_report
+
+    deck = [("", "Enchantment - Saga", 1)] * 12 + [("Put a +1/+1 counter on target creature.", "Instant", 1)] * 3
+    assert fuel_report([SAGAS], deck, 5) == (True, ["12 Sagas"])
+    assert fuel_report([COUNTERS], deck, 5) == (False, ["3 cards that put +1/+1 counters (12+ needed)"])
+
+
+def test_winning_clause_is_the_sentence_that_wins():
+    from app.services.deck_roles import winning_clause
+
+    assert winning_clause(NARCI).startswith("Whenever the final chapter ability of a Saga")
+    assert winning_clause(ASCENDANCY).endswith("you win the game.")
+    assert winning_clause("Draw a card.") == ""
+
+
+def test_pool_lines_tag_what_a_finisher_needs_and_show_its_text():
     pool = CardPool()
-    hoof = pool.add(_card("Craterhoof Behemoth", HOOF, cost="{5}{G}{G}{G}"), role="finisher")
-    assert "needs a wide board" in _card_line(hoof)
+    hoof = pool.add(_card("Craterhoof Behemoth", HOOF, cost="{5}{G}{G}{G}", rank=5), role="finisher")
+    line = _card_line(hoof)
+    assert "needs a wide board" in line
+    assert ":: Flying, haste, trample" in line  # popular, but its text explains the win
 
 
 def _saga_pool():
     pool = CardPool()
     pool.add(_card("Craterhoof Behemoth", HOOF, cost="{5}{G}{G}{G}", rank=1), role="finisher")
     pool.add(_card("Zulaport Cutthroat", ZULAPORT, cost="{1}{B}", rank=2), role="finisher")
+    pool.add(_card("Simic Ascendancy", ASCENDANCY, "Enchantment", "{G}{U}", rank=3), role="finisher")
     pool.add(_card("Exsanguinate", "Each opponent loses X life.", "Sorcery", "{X}{B}{B}", rank=50), role="finisher")
     narci = pool.add(_card("Narci, Fable Singer", NARCI, "Legendary Enchantment Creature", rank=900), role="finisher")
     narci.roles.add("theme")
@@ -346,41 +382,118 @@ def _saga_pool():
     return pool
 
 
+_FINISHER_TARGETS = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
+
+
 def test_finisher_fill_skips_finishers_this_deck_cannot_feed():
-    targets = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
     picks = {"theme": [f"Saga {i}" for i in range(55)]}  # no creatures at all
-    deck = assemble_deck(_saga_pool(), picks, targets, 99, {"G", "B"}, 0, [])
+    deck = assemble_deck(_saga_pool(), picks, _FINISHER_TARGETS, 99, {"G", "B"}, 0, [])
     names = {c.name for c in deck}
-    # The on-theme payoff and the self-contained drain fill the gap; the overrun and the
-    # sacrifice payoff - the most played - are left out of a deck with no board.
+    # The on-theme payoff and the self-contained drain fill the gap; the overrun, the
+    # sacrifice payoff and the counters win - the most played - are left out.
     assert {"Narci, Fable Singer", "Exsanguinate"} <= names
-    assert "Craterhoof Behemoth" not in names and "Zulaport Cutthroat" not in names
+    assert not {"Craterhoof Behemoth", "Zulaport Cutthroat", "Simic Ascendancy"} & names
 
 
-def test_build_explains_how_each_finisher_wins():
+def test_picked_finisher_the_deck_cannot_power_is_replaced():
+    picks = {
+        "finisher": ["Craterhoof Behemoth", "Simic Ascendancy", "Exsanguinate"],
+        "theme": [f"Saga {i}" for i in range(55)],
+    }
+    notes = []
+    deck = assemble_deck(_saga_pool(), picks, _FINISHER_TARGETS, 99, {"G", "B"}, 0, notes)
+    names = {c.name for c in deck}
+    assert sum(c.count for c in deck) == 99
+    assert not {"Craterhoof Behemoth", "Simic Ascendancy"} & names
+    assert {"Exsanguinate", "Narci, Fable Singer"} <= names
+    note = next(n for n in notes if n.startswith("Left out finisher(s)"))
+    assert "Craterhoof Behemoth (needs a wide board - the deck has 0 creatures and creature-token makers (25+ needed))" in note
+    assert "Simic Ascendancy (needs +1/+1 counters - the deck has 0 cards that put +1/+1 counters (12+ needed))" in note
+
+
+def _token_deck(outlets):
+    pool = _saga_pool()
+    for i in range(25):
+        pool.add(_card(f"Maker {i}", "Create two 1/1 green Saproling creature tokens.", "Sorcery", rank=2000 + i), role="theme")
+    for i in range(outlets):
+        pool.add(_card(f"Altar {i}", "Sacrifice a creature: Add {C}{C}.", "Artifact", "{3}", rank=3000 + i), role="theme")
+    picks = {
+        "finisher": ["Craterhoof Behemoth", "Zulaport Cutthroat"],
+        "theme": [f"Maker {i}" for i in range(25)] + [f"Altar {i}" for i in range(outlets)]
+        + [f"Saga {i}" for i in range(40)],
+    }
+    notes = []
+    deck = assemble_deck(pool, picks, _FINISHER_TARGETS, 99, {"G", "B"}, 0, notes)
+    return {c.name for c in deck}, notes
+
+
+def test_token_deck_keeps_its_overrun_and_needs_outlets_for_sacrifice_payoffs():
+    names, notes = _token_deck(outlets=0)
+    assert "Craterhoof Behemoth" in names  # 25 creature-token makers feed an overrun
+    assert "Zulaport Cutthroat" not in names
+    assert any("Zulaport Cutthroat (needs a sacrifice engine" in n and "0 sacrifice outlets (2+ needed)" in n for n in notes)
+    names, _ = _token_deck(outlets=2)
+    assert {"Craterhoof Behemoth", "Zulaport Cutthroat"} <= names
+
+
+def _deck_card(name, text, type_line="Enchantment", count=1):
+    return MagicCard(name=name, oracle_text=text, type_line=type_line, count=count)
+
+
+def test_win_conditions_need_their_fuel_and_a_concrete_reason():
     from app.services.deck_builder import _win_conditions_text
 
     pool = _saga_pool()
     deck = [
-        MagicCard(name="Narci, Fable Singer", oracle_text=NARCI),
-        MagicCard(name="Exsanguinate", oracle_text="Each opponent loses X life.", type_line="Sorcery"),
-        MagicCard(name="Torment", oracle_text="Each opponent loses 3 life.", type_line="Sorcery"),
-        MagicCard(name="Saga 1", type_line="Enchantment - Saga"),
+        _deck_card("Narci, Fable Singer", NARCI, "Legendary Enchantment Creature"),
+        _deck_card("Simic Ascendancy", ASCENDANCY),
+        _deck_card("Exsanguinate", "Each opponent loses X life.", "Sorcery"),
+        _deck_card("Torment", "Each opponent loses 3 life.", "Sorcery"),
+        _deck_card("Saga", "", "Enchantment - Saga", count=14),
     ]
     raw = [
-        {"card": pool.get("Narci, Fable Singer").id, "how": "Each finished Saga drains the table."},
-        {"card": "Exsanguinate", "how": "  Late-game drain\n for lethal. "},
-        {"card": pool.get("Craterhoof Behemoth").id, "how": "Not in the deck, so not explained."},
+        {"card": pool.get("Narci, Fable Singer").id, "how": "Each finished Saga drains every opponent."},
+        {"card": "Simic Ascendancy", "how": "Proliferate grows it to an alternate win."},
+        {"card": "Exsanguinate", "how": "Overwhelms the table with a massive drain."},
         {"card": 9999, "how": "Unknown pool number."},
         "junk",
     ]
-    assert _win_conditions_text(raw, pool, deck) == (
+    text, names, notes = _win_conditions_text(raw, pool, deck, colors=3)
+    assert text == (
         "How this deck wins:\n"
-        "Narci, Fable Singer: Each finished Saga drains the table.\n"
-        "Exsanguinate: Late-game drain for lethal.\n"
-        "Other cards here that can close out a game: Torment."
+        "Narci, Fable Singer: Each finished Saga drains every opponent. This deck has 14 Sagas to power it.\n"
+        'Exsanguinate: its rules text: "Each opponent loses X life."\n'
+        'Torment: its rules text: "Each opponent loses 3 life."'
     )
-    assert _win_conditions_text(None, pool, deck) == ""
+    assert names == ["Narci, Fable Singer", "Exsanguinate", "Torment"]
+    # Simic Ascendancy has no +1/+1 counter cards to feed it: not called a win condition.
+    assert notes == [
+        "Not counted as win conditions - the deck doesn't supply what they need: "
+        "Simic Ascendancy (0 cards that put +1/+1 counters (12+ needed))."
+    ]
+    assert _win_conditions_text(None, pool, [_deck_card("Saga", "", "Enchantment - Saga")], 3) == ("", [], [])
+
+
+def test_vague_game_plan_gets_the_real_win():
+    from app.services.deck_builder import _concrete_strategy
+
+    vague = (
+        "Chain Sagas with Tom Bombadil and proliferate. It wins by overwhelming opponents through a "
+        "relentless cascade of chapter triggers."
+    )
+    names = ["Narci, Fable Singer", "Exsanguinate"]
+    good = "Narci drains each opponent whenever a Saga finishes, and Exsanguinate ends the game."
+    assert _concrete_strategy(vague, good, names) == (
+        "Chain Sagas with Tom Bombadil and proliferate. " + good
+    )
+    # A vague or unrelated summary is replaced by the win conditions' names.
+    assert _concrete_strategy(vague, "It crushes everyone.", names) == (
+        "Chain Sagas with Tom Bombadil and proliferate. It wins with Narci, Fable Singer and "
+        "Exsanguinate (see How this deck wins)."
+    )
+    concrete = "Chain Sagas. Narci drains the table as they finish."
+    assert _concrete_strategy(concrete, good, names) == concrete
+    assert _concrete_strategy(vague, good, []) == vague
 
 
 def test_prompts_ask_for_finishers_that_fit_the_plan(monkeypatch):
@@ -391,15 +504,16 @@ def test_prompts_ask_for_finishers_that_fit_the_plan(monkeypatch):
             plan={}, targets=clamp_targets(None, 99, bracket=3), pool_text="#1 Card", deck_size=99,
         ),
     )
-    assert '"win_conditions"' in select and "win THROUGH this deck's plan" in select
-    assert "[needs a wide board]" in select
+    assert '"win_conditions"' in select and '"win_summary"' in select
+    assert "win THROUGH this deck's plan" in select and "[needs a wide board]" in select
+    assert "No vague words" in select
     plan = _prompt_of(
         monkeypatch,
         lambda svc: svc.plan_deck(
             commander={"name": "Tom Bombadil"}, bracket=3, bracket_description="Clash", user_prompt="sagas",
         ),
     )
-    assert "concretely how the deck wins" in plan
+    assert "concretely how the deck wins" in plan and "Never describe the win" in plan
     revamp = _prompt_of(
         monkeypatch,
         lambda svc: svc.revamp_deck(
@@ -408,41 +522,3 @@ def test_prompts_ask_for_finishers_that_fit_the_plan(monkeypatch):
         ),
     )
     assert "A finisher you add must win through this deck's plan" in revamp
-
-
-def test_picked_finisher_the_deck_cannot_power_is_replaced():
-    targets = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
-    picks = {"finisher": ["Craterhoof Behemoth", "Exsanguinate"], "theme": [f"Saga {i}" for i in range(55)]}
-    notes = []
-    deck = assemble_deck(_saga_pool(), picks, targets, 99, {"G", "B"}, 0, notes)
-    names = {c.name for c in deck}
-    assert sum(c.count for c in deck) == 99
-    assert "Craterhoof Behemoth" not in names
-    assert {"Exsanguinate", "Narci, Fable Singer"} <= names
-    assert any("Left out finisher(s)" in n and "Craterhoof Behemoth (needs a wide board)" in n for n in notes)
-
-
-def _token_deck(outlets):
-    pool = _saga_pool()
-    for i in range(25):
-        pool.add(_card(f"Maker {i}", "Create two 1/1 green Saproling creature tokens.", "Sorcery", rank=2000 + i), role="theme")
-    for i in range(outlets):
-        pool.add(_card(f"Altar {i}", "Sacrifice a creature: Add {C}{C}.", "Artifact", "{3}", rank=3000 + i), role="theme")
-    targets = {"lands": 37, "ramp": 0, "draw": 0, "removal": 0, "wipe": 0, "protection": 0, "finisher": 2, "theme": 60}
-    picks = {
-        "finisher": ["Craterhoof Behemoth", "Zulaport Cutthroat"],
-        "theme": [f"Maker {i}" for i in range(25)] + [f"Altar {i}" for i in range(outlets)]
-        + [f"Saga {i}" for i in range(40)],
-    }
-    notes = []
-    deck = assemble_deck(pool, picks, targets, 99, {"G", "B"}, 0, notes)
-    return {c.name for c in deck}, notes
-
-
-def test_token_deck_keeps_its_overrun_and_needs_outlets_for_sacrifice_payoffs():
-    names, notes = _token_deck(outlets=0)
-    assert "Craterhoof Behemoth" in names  # 25 creature-token makers feed an overrun
-    assert "Zulaport Cutthroat" not in names
-    assert any("Zulaport Cutthroat (needs a sacrifice engine)" in n and "0 sacrifice outlet(s)" in n for n in notes)
-    names, _ = _token_deck(outlets=2)
-    assert {"Craterhoof Behemoth", "Zulaport Cutthroat"} <= names

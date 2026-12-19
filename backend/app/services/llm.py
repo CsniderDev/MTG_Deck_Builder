@@ -385,8 +385,10 @@ class LLMService:
             "for (tribal types, counters, tokens...) unless they are needed to make the concept work. "
             "Say concretely how the deck wins - the board or resources it builds and what kind of "
             "card turns that into a win (e.g. \"Sagas finishing each turn drain the table through "
-            "Narci, Fable Singer\", \"a wide rabbit board plus an overrun\") - not \"overwhelms "
-            "opponents\" or \"a commanding board state\".\n"
+            "Narci, Fable Singer\", \"a wide rabbit board plus an overrun\"). Never describe the win "
+            "with words like overwhelm, massive, unstoppable, relentless, dominate or a "
+            "commanding board state - name the mechanism that takes the opponents' life totals "
+            "to zero (or wins outright).\n"
             "- targets are card counts for a 99-card deck; cards for the theme fill the rest, "
             "which should leave 25-35 cards for the strategy. Typical: lands 36-38 (at least 35; "
             "28 + 2 per color + the average mana value is a good estimate, a little lower for a "
@@ -571,6 +573,8 @@ class LLMService:
             "  },\n"
             '  "win_conditions": [{"card": <pool number of a finisher you picked>, "how": "<one '
             'sentence: how this card wins the game in THIS deck>"}, "..."],\n'
+            '  "win_summary": "<one sentence naming the main win conditions and how they end the '
+            'game>",\n'
             '  "explanation": "<2-4 paragraph plain-text explanation of the deck plan>",\n'
             '  "notes": ["<optional short bullet>", "..."]\n'
             "}\n"
@@ -602,9 +606,15 @@ class LLMService:
             "them, at least half the finishers should be such theme payoffs.\n"
             "- win_conditions: one entry per card you picked that wins games - the finishers AND "
             "theme payoffs that drain, burn or overrun (e.g. Narci, Fable Singer in a Saga deck) - "
-            "saying concretely how it ends "
-            "the game in this deck (what it uses from the deck - Sagas, tokens, counters... - "
-            "and what it does to the opponents). If you can't say how, pick another card.\n"
+            "saying concretely how it ends the game in this deck: what its rules text (shown "
+            "after ::) does to the opponents - life loss, damage, extra combat, an alternate win - "
+            "and what in this deck powers it (the Sagas, tokens, counters or sacrifice outlets "
+            "you picked). The server counts that fuel in the final deck and leaves out a card "
+            "the deck can't power. No vague words (overwhelm, massive, unstoppable, relentless, "
+            "dominate); if you can't say how, pick another card.\n"
+            "- win_summary: one sentence naming the win conditions and how they take the "
+            "opponents out (e.g. \"Narci and Dathon drain each opponent as Sagas resolve, and "
+            "The Coming of Galactus finishes them\").\n"
             "- explanation: the plan, engine, card flow and interaction. Leave the finishers "
             "out of it - win_conditions explains them, and the server adds that section.\n"
             "- Ramp: prefer cheap ramp (2 mana or less), ramp that fixes colors in 3+ color decks, "

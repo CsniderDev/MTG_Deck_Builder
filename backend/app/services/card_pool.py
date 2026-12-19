@@ -51,7 +51,9 @@ from .deck_roles import (
     card_jobs,
     curve_cap,
     default_targets,
+    finisher_fuels,
     finisher_needs,
+    fuel_report,
     is_one_sided_wipe,
     jobs_label,
     mana_value,
@@ -687,7 +689,13 @@ async def build_card_pool(
 def _needs_oracle_text(card: PoolCard) -> bool:
     """Include rules text only for cards the model may not know (saves prompt space)."""
     rank = card.data.get("edhrec_rank")
-    return bool(EXPLORE_TAGS & card.tags) or card.max_copies > 1 or rank is None or rank > 3000
+    return (
+        bool(EXPLORE_TAGS & card.tags)
+        or card.max_copies > 1
+        or rank is None
+        or rank > 3000
+        or "finisher" in card.jobs  # its win conditions are explained from this text
+    )
 
 
 def _card_line(card: PoolCard, include_prices: bool = False, numbered: bool = True) -> str:
@@ -1028,17 +1036,23 @@ def assemble_deck(
     # dropped; the filler gives its slot to a finisher that fits. On-theme cards stay.
     # Measured on the trimmed picks without the finishers being judged.
     finishers = [c for c in nonlands if "finisher" in c.jobs and "theme" not in c.roles]
-    feed = _deck_feed([c for c in nonlands if c not in finishers], copies, len(colors))
-    unfit = [c for c in finishers if not _finisher_fits(c, feed)]
+    others = _entries([c for c in nonlands if c not in finishers], copies)
+    unfit: list[tuple[PoolCard, list[str]]] = []
+    for card in finishers:
+        fits, facts = fuel_report(finisher_fuels(oracle_text(card.data)), others, len(colors))
+        if not fits:
+            unfit.append((card, facts))
     if unfit:
-        nonlands = [c for c in nonlands if c not in unfit]
-        for card in unfit:
-            seen.discard(card.key)
+        dropped = {card.key for card, _ in unfit}
+        nonlands = [c for c in nonlands if c.key not in dropped]
+        seen.difference_update(dropped)
         notes.append(
             "Left out finisher(s) this deck can't power: "
-            + ", ".join(f"{c.name} ({finisher_needs(oracle_text(c.data))})" for c in unfit)
-            + f" - the rest of the deck has {feed.board} creatures and creature-token makers "
-            f"and {feed.outlets} sacrifice outlet(s)."
+            + "; ".join(
+                f"{card.name} ({finisher_needs(oracle_text(card.data))} - the deck has {', '.join(facts)})"
+                for card, facts in unfit
+            )
+            + "."
         )
 
     # Fill roles the picks left short, then the theme, from the best-ranked candidates.
@@ -1073,9 +1087,9 @@ def assemble_deck(
         elif role == "finisher":
             # Finishers that win through the concept first; a finisher that needs what
             # this deck lacks (an overrun with few creatures) is never filled in.
-            feed = _deck_feed(nonlands, copies, len(colors))
+            others = _entries(nonlands, copies)
             ordered = [c for c in ordered if "theme" in c.roles] + [
-                c for c in ordered if "theme" not in c.roles and _finisher_fits(c, feed)
+                c for c in ordered if "theme" not in c.roles and _finisher_fits(c, others, len(colors))
             ]
         return ordered
 
@@ -1149,52 +1163,14 @@ def assemble_deck(
 _TOKEN_MAKER_RE = re.compile(r"\bcreate\b[^.]*?(?:\d+/\d+|creature tok)", re.I)
 
 
-# "Sacrifice a creature: ..." (Viscera Seer, Ashnod's Altar): what turns a death-drain
-# payoff like Zulaport Cutthroat into a finisher.
-_SAC_OUTLET_RE = re.compile(
-    r"\bsacrifice (?:a|an|another|one or more|any number of) (?:other )?(?:nontoken )?"
-    r"(?:creature|token|artifact or creature|creature or artifact)s?(?: you control)?[^.:]{0,20}:",
-    re.I,
-)
-SAC_OUTLETS_NEEDED = 2
+def _entries(cards: list[PoolCard], copies: dict[str, int]) -> list[tuple[str, str, int]]:
+    """(rules text, type line, copies) of pool cards, for the finisher fuel checks."""
+    return [(oracle_text(c.data), c.type_line, copies.get(c.key, 1)) for c in cards]
 
 
-@dataclass(frozen=True)
-class _DeckFeed:
-    """What the deck gives its finishers: a board, sacrifice outlets, colors."""
-
-    board: int
-    outlets: int
-    colors: int
-
-
-def _deck_feed(cards: list[PoolCard], copies: dict[str, int], colors: int) -> _DeckFeed:
-    return _DeckFeed(
-        board=_board_size(cards, copies),
-        outlets=sum(1 for c in cards if _SAC_OUTLET_RE.search(oracle_text(c.data))),
-        colors=colors,
-    )
-
-
-def _board_size(cards: list[PoolCard], copies: dict[str, int]) -> int:
-    """Creatures plus creature-token makers: how wide a board the deck can build."""
-    return sum(
-        copies.get(c.key, 1)
-        for c in cards
-        if "Creature" in c.type_line or _TOKEN_MAKER_RE.search(oracle_text(c.data))
-    )
-
-
-def _finisher_fits(card: PoolCard, feed: _DeckFeed) -> bool:
-    """Whether a finisher can work with what the rest of the deck provides."""
-    needs = finisher_needs(oracle_text(card.data))
-    if needs == "needs a wide board":
-        return feed.board >= CREATURE_DECK
-    if needs == "needs a sacrifice engine":
-        return feed.outlets >= SAC_OUTLETS_NEEDED and feed.board >= CREATURE_DECK
-    if needs == "needs heavy devotion":
-        return feed.colors <= 2
-    return True
+def _finisher_fits(card: PoolCard, others: list[tuple[str, str, int]], colors: int) -> bool:
+    """Whether the rest of the deck supplies what this finisher runs on."""
+    return fuel_report(finisher_fuels(oracle_text(card.data)), others, colors)[0]
 
 
 def _scale_roles_for_copies(targets: dict[str, int], nonland: int, extra: int) -> dict[str, int]:
