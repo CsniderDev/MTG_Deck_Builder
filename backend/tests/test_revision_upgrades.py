@@ -311,3 +311,90 @@ def test_mana_value_of_a_double_faced_decklist_card():
     # Faces carry no cost (it used to crash on them); the entry's own cost is the front face's.
     assert mana_value(MagicCard(name="Wear // Tear", card_faces=faces)) == 0
     assert mana_value(MagicCard(name="Wear // Tear", mana_cost="{1}{R} // {W}", card_faces=faces)) == 2
+
+
+# --- basics to duals ------------------------------------------------------------------------
+
+
+def _basics_deck(plains=10, swamps=8, extra=()):
+    return [
+        MagicCard(name="Plains", count=plains, type_line="Basic Land - Plains"),
+        MagicCard(name="Swamp", count=swamps, type_line="Basic Land - Swamp"),
+        *extra,
+    ]
+
+
+def _duals(n):
+    return [_land(f"Dual {i}", SHOCK, ["W", "B"], "Land - Plains Swamp") for i in range(n)]
+
+
+def test_basics_become_duals_up_to_the_fixing_target():
+    from app.services.revision_upgrades import FIXING_TARGET, basics_to_duals
+
+    deck = _basics_deck(extra=[_spell(f"Dual Old {i}", type_line="Land") for i in range(0)])
+    notes = []
+    swaps = basics_to_duals(deck, _duals(20), {"W", "B"}, 4, notes)
+    assert len(swaps) == FIXING_TARGET[2] == 10  # two colors: 10 lands that make both
+    plains = next(c.count for c in deck if c.name == "Plains")
+    swamps = next(c.count for c in deck if c.name == "Swamp")
+    assert plains + swamps == 8 and min(plains, swamps) >= 2
+    assert sum(c.count for c in deck) == 18  # land count unchanged
+    assert swaps[0].removed[0].name == "Plains"  # the most plentiful basic goes first
+    assert any("Converted 10 basic land(s) to dual lands" in n for n in notes)
+
+
+def test_basic_conversion_keeps_basics_for_ramp_that_fetches_them():
+    from app.services.revision_upgrades import basics_to_duals
+
+    cultivate = "Search your library for up to two basic land cards, reveal those cards, put one onto the battlefield tapped and the other into your hand."
+    ramp = [_spell(f"Cultivate {i}", cultivate) for i in range(8)]
+    deck = _basics_deck(plains=6, swamps=6, extra=ramp)
+    swaps = basics_to_duals(deck, _duals(20), {"W", "B"}, 4, [])
+    basics_left = sum(c.count for c in deck if c.name in {"Plains", "Swamp"})
+    assert basics_left == 10 and len(swaps) == 2  # 8 searchers + 2 colors stay basic
+
+
+def test_basic_conversion_counts_existing_duals_and_skips_mono_color():
+    from app.services.revision_upgrades import basics_to_duals
+
+    owned = [
+        MagicCard(name=f"Owned {i}", type_line="Land", produced_mana=["W", "B"], oracle_text="{T}: Add {W} or {B}.")
+        for i in range(9)
+    ]
+    deck = _basics_deck(extra=owned)
+    assert len(basics_to_duals(deck, _duals(5), {"W", "B"}, 4, [])) == 1  # 9 + 1 = 10
+    assert basics_to_duals(_basics_deck(), _duals(5), {"W"}, 4, []) == []
+
+
+def test_basic_conversion_prefers_a_dual_that_makes_the_basics_color_and_drops_empty_basics():
+    from app.services.revision_upgrades import basics_to_duals
+
+    deck = _basics_deck(plains=3, swamps=10)
+    upgrades = [_land("Boros Thing", SHOCK, ["R", "W"]), _land("Orzhov Thing", SHOCK, ["W", "B"])]
+    swaps = basics_to_duals(deck, upgrades, {"W", "B", "R"}, 4, [])
+    assert [(s.removed[0].name, s.added[0].name) for s in swaps][0] == ("Swamp", "Orzhov Thing")
+    one = [MagicCard(name="Plains", count=3, type_line="Basic Land - Plains"), MagicCard(name="Swamp", count=3, type_line="Basic Land - Swamp")]
+    basics_to_duals(one, _duals(5), {"W", "B"}, 4, [])
+    assert all(c.count > 0 for c in one)
+
+
+def test_reconcile_shows_the_basic_that_actually_left():
+    from app.models.schemas import DeckSubstitution
+    from app.services.swaps import _reconcile_substitutions
+
+    previous = [{"name": "Plains", "count": 5}, {"name": "Swamp", "count": 5}]
+    # Plains became a dual, then balancing turned a Swamp into a Plains.
+    final = [MagicCard(name="Plains", count=5), MagicCard(name="Swamp", count=4), MagicCard(name="Godless Shrine")]
+    subs = [DeckSubstitution(removed=[MagicCard(name="Plains")], added=[MagicCard(name="Godless Shrine")], explanation="dual")]
+    shown = _reconcile_substitutions(subs, previous, final)
+    assert [(s.removed[0].name, s.added[0].name) for s in shown] == [("Swamp", "Godless Shrine")]
+
+
+def test_basic_conversion_explains_the_colors_not_which_basic():
+    from app.services.revision_upgrades import basics_to_duals
+
+    swaps = basics_to_duals(_basics_deck(), _duals(1), {"W", "B"}, 4, [])
+    assert swaps[0].explanation == (
+        "Mana base upgrade for bracket 4: Dual 0 takes a basic land's place and makes white or "
+        "black, so the deck finds its colors on time."
+    )

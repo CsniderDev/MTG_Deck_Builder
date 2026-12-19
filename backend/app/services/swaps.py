@@ -381,10 +381,19 @@ def _reconcile_substitutions(
     gone = Counter({k: previous[k] - final[k] for k in previous if previous[k] > final[k]})
     joined = Counter({k: final[k] - previous[k] for k in final if final[k] > previous[k]})
 
+    basics = {name.lower() for name in _BASIC_NAMES}
+
     def claim(cards: list[MagicCard], available: Counter) -> list[MagicCard]:
         shown: list[MagicCard] = []
         for card in cards:
             key = card.name.strip().lower()
+            if key in basics and not available[key]:
+                # Basic balancing may have moved the cut to another basic type (a Plains
+                # turned dual, then a Swamp became a Plains): show the basic that left.
+                other = next((b for b in sorted(basics) if available[b] > 0), None)
+                if other is not None:
+                    key = other
+                    card = card.model_copy(update={"name": next(n for n in _BASIC_NAMES if n.lower() == other)})
             count = min(max(1, card.count or 1), available[key])
             if count > 0:
                 available[key] -= count

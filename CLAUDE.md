@@ -349,7 +349,11 @@ cards, don't swap lands), roles filled to the bracket targets, and `_upgrade_man
 enter tapped (`is_slow_land`: guildgates, gain lands, Evolving Wilds; not triomes or other lands with two
 basic types) are replaced by `upgrade_lands` - untapped or conditionally tapped lands for 2+ of the deck's
 colors from a Scryfall `t:land -t:basic id<=` search, most played first, within the budget's per-card cap.
-`merge_chained_swaps` folds a server fix of a card the model just added into the model's swap.
+`merge_chained_swaps` folds a server fix of a card the model just added into the model's swap. Then
+`basics_to_duals` converts basics (most plentiful first) to the remaining upgrade lands until the deck has
+`FIXING_TARGET` lands making 2+ of its colors (2 colors: 10, 3: 15, 4: 17, 5: 18; at most 10 per revision),
+keeping at least 2 basics per color and one per card that searches for basics (Cultivate, fetches).
+`_reconcile_substitutions` shows whichever basic actually left, since basic balancing runs afterwards.
 
 Scryfall requests are spaced 500ms apart for search/named/collection endpoints (100ms for others)
 with 429 retry/backoff - bursts above that earned 16-60s penalties. `get_collection` retries a failed

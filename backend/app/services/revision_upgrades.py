@@ -355,3 +355,103 @@ def mana_base_swaps(
     if left:
         notes.append(f"Still entering tapped (no suitable replacement or kept on purpose): {', '.join(left)}.")
     return swaps
+
+
+# Lands that make two or more of the deck's colors in a typical bracket 3-4 mana base,
+# by number of colors; basics are converted until the deck has this many (at most
+# MAX_BASIC_CONVERSIONS per revision).
+FIXING_TARGET = {2: 10, 3: 15, 4: 17, 5: 18}
+MAX_BASIC_CONVERSIONS = 10
+MIN_BASICS_PER_COLOR = 2
+_BASIC_COLOR = {"Plains": "W", "Island": "U", "Swamp": "B", "Mountain": "R", "Forest": "G"}
+# Ramp and fetches that need basics in the library (Cultivate, Farseek, Fabled Passage).
+_BASIC_SEARCH_RE = re.compile(
+    r"search your library for [^.]*\b(?:basic land|plains|island|swamp|mountain|forest)\b", re.I
+)
+
+
+_COLOR_NAMES = {"W": "white", "U": "blue", "B": "black", "R": "red", "G": "green"}
+
+
+def _joined_colors(colors: set[str]) -> str:
+    names = [_COLOR_NAMES[c] for c in "WUBRG" if c in colors]
+    if len(names) >= 3:
+        return "any of the deck's colors" if len(names) >= 4 else ", ".join(names[:-1]) + " or " + names[-1]
+    return " or ".join(names) or "colored mana"
+
+
+def _basic_color(card: MagicCard) -> Optional[str]:
+    if "Basic" not in _front_type(card):
+        return None
+    return next((color for basic, color in _BASIC_COLOR.items() if basic in card.name), None)
+
+
+def basics_to_duals(
+    decklist: list[MagicCard],
+    upgrades: list[dict[str, Any]],
+    identity: set[str],
+    bracket: int,
+    notes: list[str],
+) -> list[DeckSubstitution]:
+    """Swap basics for dual lands until the deck has a bracket 3-4 count of lands making
+    two or more of its colors, keeping enough basics for basic-land ramp and fetches
+    (at least two of each color, and one per card that searches for them). The most
+    plentiful basic goes first; the dual that makes its color (and most others) comes in.
+    Mutates ``decklist``; returns the swaps."""
+    colors = len(identity)
+    if colors < 2:
+        return []
+    in_deck = {c.name.lower() for c in decklist}
+
+    def fixing(card: MagicCard) -> bool:
+        front = _front_type(card)
+        return "Land" in front and "Basic" not in front and len(_land_colors(card.model_dump(), identity)) >= 2
+
+    have = sum(c.count or 1 for c in decklist if fixing(c))
+    wanted = min(FIXING_TARGET.get(colors, FIXING_TARGET[5]) - have, MAX_BASIC_CONVERSIONS)
+    searchers = sum(
+        c.count or 1 for c in decklist if _BASIC_SEARCH_RE.search(card_text(c.model_dump()))
+    )
+    min_total = max(MIN_BASICS_PER_COLOR * colors, searchers + colors)
+    remaining = [d for d in upgrades if (d.get("name") or "").lower() not in in_deck]
+    swaps: list[DeckSubstitution] = []
+    while wanted > 0 and remaining:
+        basics = [c for c in decklist if _basic_color(c) in identity]
+        total = sum(c.count or 1 for c in basics)
+        spare = [c for c in basics if (c.count or 1) > MIN_BASICS_PER_COLOR]
+        if total <= min_total or not spare:
+            break
+        basic = max(spare, key=lambda c: c.count or 1)
+        color = _basic_color(basic)
+        best = max(
+            range(len(remaining)),
+            key=lambda i: (color in _land_colors(remaining[i], identity), -i),
+        )
+        data = remaining.pop(best)
+        stand_in = _to_deck_card(PoolCard(id=0, data=data))
+        stand_in.category = "Land"
+        basic.count = (basic.count or 1) - 1
+        if basic.count <= 0:
+            decklist.remove(basic)
+        decklist.append(stand_in)
+        swaps.append(
+            DeckSubstitution(
+                removed=[basic.model_copy(update={"count": 1})],
+                added=[stand_in],
+                explanation=(
+                    f"Mana base upgrade for bracket {bracket}: {stand_in.name} takes a basic land's "
+                    f"place and makes {_joined_colors(_land_colors(data, identity))}, so the deck "
+                    "finds its colors on time."
+                ),
+            )
+        )
+        wanted -= 1
+    if swaps:
+        added = Counter(s.removed[0].name for s in swaps)
+        notes.append(
+            f"Converted {len(swaps)} basic land(s) to dual lands for bracket {bracket} "
+            f"({', '.join(f'{n} {name}' for name, n in added.items())} -> "
+            f"{', '.join(s.added[0].name for s in swaps)}); the deck now has "
+            f"{have + len(swaps)} lands that make two or more of its colors."
+        )
+    return swaps

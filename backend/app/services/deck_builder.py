@@ -127,6 +127,7 @@ from .revision_rules import (
     MAX_PLAN_QUERIES,
 )
 from .revision_upgrades import (
+    basics_to_duals,
     mana_base_swaps,
     merge_chained_swaps,
     role_floor_swaps,
@@ -1059,7 +1060,7 @@ class DeckBuilder:
         notes: list[str],
     ) -> list[DeckSubstitution]:
         """Bracket 3+ upgrades: lands that always enter tapped make way for shocks,
-        fetches, check, pain and fast lands in the deck's colors."""
+        fetches, check, pain and fast lands in the deck's colors, then some basics do."""
         identity = set(ctx.command_zone.get("color_identity") or []) & set("WUBRG")
         if len(identity) < 2:
             return []
@@ -1071,7 +1072,9 @@ class DeckBuilder:
             return []
         blocked = {name.lower() for name in excluded} | {c.name.lower() for c in decklist}
         lands = upgrade_lands(results, identity, blocked, card_price_cap(ctx.budget))
-        return mana_base_swaps(decklist, lands, identity, ctx.locked, ctx.request.bracket, notes)
+        swaps = mana_base_swaps(decklist, lands, identity, ctx.locked, ctx.request.bracket, notes)
+        # Then basics become duals, up to a bracket 3-4 count of lands that fix colors.
+        return swaps + basics_to_duals(decklist, lands, identity, ctx.request.bracket, notes)
 
     async def _enforce_revision_budget(
         self,
