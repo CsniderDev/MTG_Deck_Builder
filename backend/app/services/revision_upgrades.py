@@ -27,8 +27,11 @@ from .deck_roles import (
     finisher_fuels,
     fuel_report,
     is_one_sided_wipe,
+    MAX_BASICS,
+    MAX_BASICS_MIN_BRACKET,
     jobs_of,
     mana_value,
+    max_basics,
 )
 from .land_base import _fetchable_colors
 
@@ -272,7 +275,27 @@ def is_slow_land(card: MagicCard) -> bool:
         return False
     if sum(t in front for t in _BASIC_TYPES) >= 2:
         return False
-    return always_enters_tapped(card_text(card.model_dump()))
+    text = card_text(card.model_dump())
+    return always_enters_tapped(text) and _only_mana(text)
+
+
+# What a plain mana land's text says: enters tapped, taps for mana, a life or scry
+# rider, a chosen color (Thriving lands), or fetching basics (Evolving Wilds). Anything
+# else - making tokens (Memorial to Glory), hideaway, cycling - is why the land is there.
+_MANA_ONLY_RE = re.compile(
+    r"enters (?:the battlefield )?tapped|^\(?\{t\}: add|^add \{|you gain 1 life|\bscry 1\b|"
+    r"choose a color|search your library for [^.]*\bland cards?|^\(.*\)$|^[^.]*\bthen shuffle",
+    re.I,
+)
+
+
+def _only_mana(text: str) -> bool:
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(_strip_reminders(text)) if s.strip()]
+    return all(_MANA_ONLY_RE.search(s) for s in sentences)
+
+
+def _strip_reminders(text: str) -> str:
+    return re.sub(r"\([^)]*\)", "", text or "")
 
 
 def _land_colors(data: dict[str, Any], identity: set[str]) -> set[str]:
@@ -357,11 +380,8 @@ def mana_base_swaps(
     return swaps
 
 
-# Lands that make two or more of the deck's colors in a typical bracket 3-4 mana base,
-# by number of colors; basics are converted until the deck has this many (at most
-# MAX_BASIC_CONVERSIONS per revision).
-FIXING_TARGET = {2: 10, 3: 15, 4: 17, 5: 18}
-MAX_BASIC_CONVERSIONS = 10
+# Basics above deck_roles.MAX_BASICS become duals, this many at most per build or revision.
+MAX_BASIC_CONVERSIONS = 25
 MIN_BASICS_PER_COLOR = 2
 _BASIC_COLOR = {"Plains": "W", "Island": "U", "Swamp": "B", "Mountain": "R", "Forest": "G"}
 # Ramp and fetches that need basics in the library (Cultivate, Farseek, Fabled Passage).
@@ -393,33 +413,26 @@ def basics_to_duals(
     bracket: int,
     notes: list[str],
 ) -> list[DeckSubstitution]:
-    """Swap basics for dual lands until the deck has a bracket 3-4 count of lands making
-    two or more of its colors, keeping enough basics for basic-land ramp and fetches
-    (at least two of each color, and one per card that searches for them). The most
-    plentiful basic goes first; the dual that makes its color (and most others) comes in.
-    Mutates ``decklist``; returns the swaps."""
+    """Swap basics for dual lands until the deck is down to ``max_basics`` for its colors,
+    keeping enough basics for basic-land ramp and fetches (at least two of each color,
+    and one per card that searches for them). The most plentiful basic goes first; the
+    dual that makes its color (and most others) comes in. Mutates ``decklist``."""
     colors = len(identity)
-    if colors < 2:
+    cap = max_basics(colors)
+    if cap is None:
         return []
     in_deck = {c.name.lower() for c in decklist}
-
-    def fixing(card: MagicCard) -> bool:
-        front = _front_type(card)
-        return "Land" in front and "Basic" not in front and len(_land_colors(card.model_dump(), identity)) >= 2
-
-    have = sum(c.count or 1 for c in decklist if fixing(c))
-    wanted = min(FIXING_TARGET.get(colors, FIXING_TARGET[5]) - have, MAX_BASIC_CONVERSIONS)
     searchers = sum(
         c.count or 1 for c in decklist if _BASIC_SEARCH_RE.search(card_text(c.model_dump()))
     )
-    min_total = max(MIN_BASICS_PER_COLOR * colors, searchers + colors)
+    floor = max(cap, MIN_BASICS_PER_COLOR * colors, searchers + colors)
     remaining = [d for d in upgrades if (d.get("name") or "").lower() not in in_deck]
     swaps: list[DeckSubstitution] = []
-    while wanted > 0 and remaining:
+    while len(swaps) < MAX_BASIC_CONVERSIONS and remaining:
         basics = [c for c in decklist if _basic_color(c) in identity]
         total = sum(c.count or 1 for c in basics)
         spare = [c for c in basics if (c.count or 1) > MIN_BASICS_PER_COLOR]
-        if total <= min_total or not spare:
+        if total <= floor or not spare:
             break
         basic = max(spare, key=lambda c: c.count or 1)
         color = _basic_color(basic)
@@ -439,19 +452,17 @@ def basics_to_duals(
                 removed=[basic.model_copy(update={"count": 1})],
                 added=[stand_in],
                 explanation=(
-                    f"Mana base upgrade for bracket {bracket}: {stand_in.name} takes a basic land's "
+                    f"Mana base for bracket {bracket}: {stand_in.name} takes a basic land's "
                     f"place and makes {_joined_colors(_land_colors(data, identity))}, so the deck "
                     "finds its colors on time."
                 ),
             )
         )
-        wanted -= 1
     if swaps:
-        added = Counter(s.removed[0].name for s in swaps)
+        left = sum(c.count or 1 for c in decklist if _basic_color(c) in identity)
         notes.append(
-            f"Converted {len(swaps)} basic land(s) to dual lands for bracket {bracket} "
-            f"({', '.join(f'{n} {name}' for name, n in added.items())} -> "
-            f"{', '.join(s.added[0].name for s in swaps)}); the deck now has "
-            f"{have + len(swaps)} lands that make two or more of its colors."
+            f"Converted {len(swaps)} basic land(s) to dual lands "
+            f"({', '.join(s.added[0].name for s in swaps)}): a {colors}-color deck runs about "
+            f"{cap} basics at most; this one now has {left}."
         )
     return swaps

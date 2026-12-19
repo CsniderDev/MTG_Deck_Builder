@@ -125,8 +125,10 @@ from .revision_rules import (
     _swap_target,
     _wants_direction_change,
     MAX_PLAN_QUERIES,
+    UPGRADE_MIN_BRACKET,
 )
 from .revision_upgrades import (
+    MAX_BASICS_MIN_BRACKET,
     basics_to_duals,
     mana_base_swaps,
     merge_chained_swaps,
@@ -453,6 +455,18 @@ class DeckBuilder:
         decklist = await self._enforce_land_count(
             decklist, command_cards, recommendations, banned_list | gamechangers, notes
         )
+        colors = identity & set("WUBRG")
+        if request.bracket >= MAX_BASICS_MIN_BRACKET and len(colors) >= 2:
+            lands = await self._fixing_lands(
+                colors, pool.cards, banned_list | gamechangers | {c.name.lower() for c in decklist}, budget
+            )
+            if request.bracket >= UPGRADE_MIN_BRACKET:
+                # Bracket 3+ mana bases: lands that always enter tapped make way for
+                # untapped duals (on-theme lands, e.g. Gates in a Gates deck, stay).
+                on_theme_lands = {c.name for c in pool.cards if c.is_land and "theme" in c.roles}
+                mana_base_swaps(decklist, lands, colors, on_theme_lands, request.bracket, notes)
+            # A 3-color deck runs about 3 of each basic: the rest become duals.
+            basics_to_duals(decklist, lands, colors, request.bracket, notes)
         decklist = await self._balance_basics(decklist, command_cards, notes)
         if budget is not None:
             pool_data = {card.key: card.data for card in pool.cards}
@@ -1064,17 +1078,30 @@ class DeckBuilder:
         identity = set(ctx.command_zone.get("color_identity") or []) & set("WUBRG")
         if len(identity) < 2:
             return []
-        ci = "".join(c for c in "WUBRG" if c in identity)
-        try:
-            results = await self._scryfall.search(f"t:land -t:basic id<={ci}", order="edhrec")
-        except (ScryfallError, httpx.HTTPError) as exc:
-            logger.warning("Mana base upgrade search failed: %s", exc)
-            return []
-        blocked = {name.lower() for name in excluded} | {c.name.lower() for c in decklist}
-        lands = upgrade_lands(results, identity, blocked, card_price_cap(ctx.budget))
+        pool = ctx.theme_pool.cards if ctx.theme_pool else []
+        lands = await self._fixing_lands(identity, pool, excluded | {c.name.lower() for c in decklist}, ctx.budget)
         swaps = mana_base_swaps(decklist, lands, identity, ctx.locked, ctx.request.bracket, notes)
         # Then basics become duals, up to a bracket 3-4 count of lands that fix colors.
         return swaps + basics_to_duals(decklist, lands, identity, ctx.request.bracket, notes)
+
+    async def _fixing_lands(
+        self,
+        identity: set[str],
+        pool_cards: Iterable[Any],
+        blocked: set[str],
+        budget: Optional[float],
+    ) -> list[dict[str, Any]]:
+        """Untapped (or conditionally tapped) lands for 2+ of the deck's colors: the ones
+        this commander's decks play (pool) first, then the most played in its colors."""
+        ci = "".join(c for c in "WUBRG" if c in identity)
+        results: list[dict[str, Any]] = [c.data for c in pool_cards if c.is_land]
+        try:
+            results += await self._scryfall.search(f"t:land -t:basic id<={ci}", order="edhrec")
+        except Exception as exc:  # optional extra candidates, like the pool's own searches
+            logger.warning("Dual land search failed: %s", exc)
+        seen: set[str] = set()
+        unique = [d for d in results if not ((n := (d.get("name") or "").lower()) in seen or seen.add(n))]
+        return upgrade_lands(unique, identity, {name.lower() for name in blocked}, card_price_cap(budget))
 
     async def _enforce_revision_budget(
         self,

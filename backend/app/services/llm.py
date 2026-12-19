@@ -20,7 +20,7 @@ import httpx
 from ..config import get_settings
 from ..constants import GAMECHANGER_CATEGORIES, bracket_rules
 from .budget import budget_instructions
-from .deck_roles import JOB_LABELS, curve_cap, default_targets
+from .deck_roles import JOB_LABELS, MAX_BASICS_MIN_BRACKET, curve_cap, default_targets, max_basics
 from .llm_providers import LLMEmptyResponseError, LLMProvider, create_provider
 
 logger = logging.getLogger(__name__)
@@ -89,6 +89,18 @@ def _bracket_extra_rules(bracket: int, tagged: bool = False) -> str:
 
 # A bare pool number like #12 right after "[", "," or ":" (never inside a string).
 _BARE_POOL_NUMBER_RE = re.compile(r'([\[,:]\s*)#(\d+)\b')
+
+
+def _land_mix_rule(ci: str, lands: int, bracket: int) -> str:
+    """How many basics vs. dual lands the deck should run (revision_upgrades.MAX_BASICS)."""
+    colors = len(set(ci) & set("WUBRG"))
+    cap = max_basics(colors) if bracket >= MAX_BASICS_MIN_BRACKET else None
+    if cap is None:
+        return f"pick enough color fixing for the deck's colors within the {lands} lands."
+    return (
+        f"a {colors}-color deck runs at most about {cap} basics, so pick about {lands - cap} "
+        f"nonbasic lands of the {lands} (the server swaps extra basics for duals)."
+    )
 
 
 def _finisher_rule(bracket: int) -> str:
@@ -644,9 +656,10 @@ class LLMService:
             "- Only pick numbers from the pool. Every card in it is verified Commander-legal and "
             "in the deck's colors.\n"
             f"- {gc_rule}\n"
-            "- Nonbasic lands: pick enough color fixing for the deck's colors (more for 3+ colors), "
-            "weighting colors by how many mana symbols the spells need, plus a few utility lands "
-            f"that fit the plan - leaving room for basics within the {targets['lands']} lands.\n"
+            f"- Nonbasic lands: {_land_mix_rule(ci, targets['lands'], bracket)} Prefer lands that "
+            "enter untapped (shock, fetch, check, pain, fast, slow, pathway and verge lands, "
+            "Command Tower), weight colors by how many mana symbols the spells need, and add a "
+            "few utility lands that fit the plan.\n"
             f"- Mana curve: keep the nonland picks' average mana value around 2.5-{curve_cap(bracket):.1f}"
             + (" - this bracket rewards a low curve and cheap interaction" if bracket >= 4 else "")
             + ". The server adds lands for a higher curve, at the cost of theme slots.\n"

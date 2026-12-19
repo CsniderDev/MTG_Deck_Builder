@@ -328,19 +328,39 @@ def _duals(n):
     return [_land(f"Dual {i}", SHOCK, ["W", "B"], "Land - Plains Swamp") for i in range(n)]
 
 
-def test_basics_become_duals_up_to_the_fixing_target():
-    from app.services.revision_upgrades import FIXING_TARGET, basics_to_duals
+def _mardu_basics(each=9, extra=()):
+    return [
+        MagicCard(name="Plains", count=each, type_line="Basic Land - Plains"),
+        MagicCard(name="Swamp", count=each, type_line="Basic Land - Swamp"),
+        MagicCard(name="Mountain", count=each, type_line="Basic Land - Mountain"),
+        *extra,
+    ]
 
-    deck = _basics_deck(extra=[_spell(f"Dual Old {i}", type_line="Land") for i in range(0)])
+
+def _mardu_duals(n):
+    return [_land(f"Mardu Dual {i}", SHOCK, ["W", "B", "R"][:2] if i % 2 else ["B", "R"]) for i in range(n)]
+
+
+def test_three_color_decks_come_down_to_about_three_of_each_basic():
+    from app.services.revision_upgrades import MAX_BASICS, basics_to_duals
+
+    deck = _mardu_basics(each=9)  # a precon-style 27 basics
     notes = []
-    swaps = basics_to_duals(deck, _duals(20), {"W", "B"}, 4, notes)
-    assert len(swaps) == FIXING_TARGET[2] == 10  # two colors: 10 lands that make both
-    plains = next(c.count for c in deck if c.name == "Plains")
-    swamps = next(c.count for c in deck if c.name == "Swamp")
-    assert plains + swamps == 8 and min(plains, swamps) >= 2
-    assert sum(c.count for c in deck) == 18  # land count unchanged
-    assert swaps[0].removed[0].name == "Plains"  # the most plentiful basic goes first
-    assert any("Converted 10 basic land(s) to dual lands" in n for n in notes)
+    swaps = basics_to_duals(deck, _mardu_duals(30), {"W", "B", "R"}, 3, notes)
+    counts = {c.name: c.count for c in deck if c.name in {"Plains", "Swamp", "Mountain"}}
+    assert sum(counts.values()) == MAX_BASICS[3] == 9 and len(swaps) == 18
+    assert all(n == 3 for n in counts.values())  # the most plentiful basic goes first
+    assert sum(c.count for c in deck) == 27  # land count unchanged
+    assert any("a 3-color deck runs about 9 basics at most; this one now has 9" in n for n in notes)
+
+
+def test_basic_cap_by_colors_and_none_for_mono_color():
+    from app.services.revision_upgrades import basics_to_duals, max_basics
+
+    assert [max_basics(n) for n in (1, 2, 3, 4, 5)] == [None, 16, 9, 7, 5]
+    deck = _basics_deck(plains=10, swamps=8)
+    assert len(basics_to_duals(deck, _duals(20), {"W", "B"}, 3, [])) == 2  # 18 -> 16
+    assert basics_to_duals(_basics_deck(), _duals(5), {"W"}, 4, []) == []
 
 
 def test_basic_conversion_keeps_basics_for_ramp_that_fetches_them():
@@ -348,22 +368,17 @@ def test_basic_conversion_keeps_basics_for_ramp_that_fetches_them():
 
     cultivate = "Search your library for up to two basic land cards, reveal those cards, put one onto the battlefield tapped and the other into your hand."
     ramp = [_spell(f"Cultivate {i}", cultivate) for i in range(8)]
-    deck = _basics_deck(plains=6, swamps=6, extra=ramp)
-    swaps = basics_to_duals(deck, _duals(20), {"W", "B"}, 4, [])
-    basics_left = sum(c.count for c in deck if c.name in {"Plains", "Swamp"})
-    assert basics_left == 10 and len(swaps) == 2  # 8 searchers + 2 colors stay basic
+    deck = _mardu_basics(each=6, extra=ramp)
+    basics_to_duals(deck, _mardu_duals(30), {"W", "B", "R"}, 3, [])
+    left = sum(c.count for c in deck if c.name in {"Plains", "Swamp", "Mountain"})
+    assert left == 11  # 8 basic searchers + 3 colors stay basic, above the cap of 9
 
 
-def test_basic_conversion_counts_existing_duals_and_skips_mono_color():
+def test_basic_conversion_stops_when_no_duals_are_left():
     from app.services.revision_upgrades import basics_to_duals
 
-    owned = [
-        MagicCard(name=f"Owned {i}", type_line="Land", produced_mana=["W", "B"], oracle_text="{T}: Add {W} or {B}.")
-        for i in range(9)
-    ]
-    deck = _basics_deck(extra=owned)
-    assert len(basics_to_duals(deck, _duals(5), {"W", "B"}, 4, [])) == 1  # 9 + 1 = 10
-    assert basics_to_duals(_basics_deck(), _duals(5), {"W"}, 4, []) == []
+    deck = _mardu_basics(each=9)
+    assert len(basics_to_duals(deck, _mardu_duals(4), {"W", "B", "R"}, 3, [])) == 4
 
 
 def test_basic_conversion_prefers_a_dual_that_makes_the_basics_color_and_drops_empty_basics():
@@ -393,8 +408,40 @@ def test_reconcile_shows_the_basic_that_actually_left():
 def test_basic_conversion_explains_the_colors_not_which_basic():
     from app.services.revision_upgrades import basics_to_duals
 
-    swaps = basics_to_duals(_basics_deck(), _duals(1), {"W", "B"}, 4, [])
+    swaps = basics_to_duals(_basics_deck(plains=10, swamps=10), _duals(1), {"W", "B"}, 4, [])
     assert swaps[0].explanation == (
-        "Mana base upgrade for bracket 4: Dual 0 takes a basic land's place and makes white or "
+        "Mana base for bracket 4: Dual 0 takes a basic land's place and makes white or "
         "black, so the deck finds its colors on time."
     )
+
+
+def test_selection_prompt_states_the_basic_cap(monkeypatch):
+    from app.services.card_pool import clamp_targets
+    from tests.test_deck_roles import _prompt_of
+
+    def prompt(ci, bracket):
+        return _prompt_of(
+            monkeypatch,
+            lambda svc: svc.select_cards(
+                commander={"name": "Caesar", "color_identity": list(ci)}, bracket=bracket,
+                bracket_description="", user_prompt="tokens", plan={},
+                targets=clamp_targets(None, 99, bracket=bracket), pool_text="#1 Card", deck_size=99,
+            ),
+        )
+
+    assert "a 3-color deck runs at most about 9 basics, so pick about 28 nonbasic lands of the 37" in prompt("WBR", 3)
+    assert "at most about" not in prompt("G", 3) and "at most about" not in prompt("WBR", 1)
+
+
+def test_utility_lands_that_enter_tapped_are_kept():
+    memorial = MagicCard(
+        name="Memorial to Glory", type_line="Land",
+        oracle_text="This land enters tapped.\n{T}: Add {W}.\n{3}{W}, {T}, Sacrifice this land: Create two 1/1 white Soldier creature tokens.",
+    )
+    temple = MagicCard(name="Temple of Malice", type_line="Land", oracle_text="This land enters tapped.\nWhen this land enters, scry 1.\n{T}: Add {B} or {R}.")
+    thriving = MagicCard(
+        name="Thriving Bluff", type_line="Land",
+        oracle_text="This land enters tapped. As it enters, choose a color other than red.\n{T}: Add {R} or one mana of the chosen color.",
+    )
+    assert not is_slow_land(memorial)
+    assert is_slow_land(temple) and is_slow_land(thriving)

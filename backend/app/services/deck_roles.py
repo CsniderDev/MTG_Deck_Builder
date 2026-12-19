@@ -383,6 +383,18 @@ def mana_value(card: Any) -> float:
     return total
 
 
+# Most basics a multicolor deck runs at bracket 2+, by number of colors: good untapped
+# duals are plentiful and cheap (check, pain, slow, pathway lands, verges), so a 3-color
+# deck runs about 3 of each basic, not 18. Basics above this are converted to duals.
+MAX_BASICS = {2: 16, 3: 9, 4: 7, 5: 5}
+MAX_BASICS_MIN_BRACKET = 2
+
+
+def max_basics(colors: int) -> Optional[int]:
+    """The most basics a deck of this many colors should run (None: mono-colored)."""
+    return MAX_BASICS.get(min(colors, 5)) if colors >= 2 else None
+
+
 def average_mana_value(values: Iterable[tuple[float, int]]) -> float:
     """Average of (mana value, copies) pairs."""
     total = count = 0.0
