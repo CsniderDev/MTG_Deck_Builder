@@ -56,6 +56,29 @@ describe('DeckForm', () => {
     });
   });
 
+  it('sends the budget box as a number and leaves it out when blank', async () => {
+    const onSubmit = vi.fn();
+    const user = userEvent.setup();
+    render(<DeckForm onSubmit={onSubmit} loading={false} />);
+
+    const budget = screen.getByLabelText(/^budget$/i);
+    expect(budget).toHaveAttribute('placeholder', expect.stringMatching(/blank: a budget in your concept/i));
+    await user.type(screen.getByLabelText(/commander/i), 'Krenko, Mob Boss');
+    await user.type(budget, '$1,250.5');
+    await user.click(screen.getByRole('button', { name: /build deck/i }));
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ budget: 1250.5 }));
+
+    await user.clear(budget);
+    await user.click(screen.getByRole('button', { name: /build deck/i }));
+    expect(onSubmit.mock.calls[1][0]).not.toHaveProperty('budget');
+  });
+
+  it('labels the budget box as an upgrade budget for existing decks', () => {
+    render(<DeckForm mode="existing" onSubmit={() => {}} loading={false} />);
+    expect(screen.getByLabelText(/upgrade budget/i)).toBeInTheDocument();
+    expect(screen.getByText(/cards taken out don't add to it/i)).toBeInTheDocument();
+  });
+
   it('disables submit while loading and shows loading copy', () => {
     render(<DeckForm onSubmit={() => {}} loading={true} initial={{ commander: 'X', bracket: 2, prompt: '' }} />);
     const button = screen.getByRole('button', { name: /building deck/i });

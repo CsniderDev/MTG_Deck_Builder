@@ -30,10 +30,12 @@ from ..models.schemas import (
     RevampDeckRequest,
 )
 from .budget import (
+    add_card_cap,
     budget_note,
     card_price_cap,
     deck_total,
     enforce_budget,
+    MIN_BUDGET,
     parse_budget,
     price_of,
     removes_budget,
@@ -140,6 +142,8 @@ from .swaps import (
     _apply_listed_swaps,
     _changed_card_count,
     _drop_invalid_revamp_cards,
+    _enforce_add_budget,
+    added_cost,
     _multi_copy_names,
     _reconcile_substitutions,
     _record_budget_swaps,
@@ -210,6 +214,17 @@ class _RevisionContext:
     researched: list[dict[str, str]] = field(default_factory=list)
     edhrec_themes: list[str] = field(default_factory=list)
     theme_pool: Optional[CardPool] = None
+    # The budget box: what this revision's additions may cost (replaces ``budget``),
+    # and the 99's cap to keep on the plan for later revisions.
+    add_budget: Optional[float] = None
+    plan_budget: Optional[float] = None
+
+    @property
+    def card_cap(self) -> Optional[float]:
+        """The most one added card may cost under this revision's budget."""
+        if self.add_budget is not None:
+            return add_card_cap(self.add_budget)
+        return card_price_cap(self.budget)
 
     @property
     def command_cards(self) -> list[dict[str, Any]]:
@@ -256,6 +271,7 @@ class DeckBuilder:
             "secondary_commander": (request.secondary_commander or "").strip().lower(),
             "bracket": request.bracket,
             "prompt": (request.prompt or "").strip(),
+            "budget": request.budget,
             "gamechangers": sorted(name.strip().lower() for name in request.gamechangers or []),
             "banned_list": sorted(name.strip().lower() for name in request.banned_list or []),
         }
@@ -277,6 +293,7 @@ class DeckBuilder:
                 (card.name.strip().lower(), int(card.count or 1)) for card in request.previous_decklist
             ),
             "change_request": (request.change_request or "").strip(),
+            "upgrade_budget": request.upgrade_budget,
             "plan": request.plan.model_dump() if request.plan else None,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -306,7 +323,15 @@ class DeckBuilder:
         bracket_desc = BRACKET_DESCRIPTIONS[request.bracket]
         limit = gamechanger_limit(request.bracket)
         has_prompt = bool((request.prompt or "").strip())
-        budget = parse_budget(request.prompt)
+        # The budget box covers the whole deck: the 99 get what the commanders leave.
+        # Without it, a budget in the concept caps the 99.
+        deck_budget = request.budget
+        commander_cost: Optional[float] = None
+        if deck_budget is not None:
+            commander_cost = round(sum(price_of(card) or 0.0 for card in command_cards), 2)
+            budget: Optional[float] = round(max(deck_budget - commander_cost, MIN_BUDGET), 2)
+        else:
+            budget = parse_budget(request.prompt)
         banned_list, gamechangers = _rules_lists(request)
         own_jobs = _commander_jobs(command_cards)
 
@@ -339,6 +364,7 @@ class DeckBuilder:
                     user_prompt=request.prompt,
                     gamechanger_limit=limit,
                     budget=budget,
+                    commander_cost=commander_cost,
                     edhrec_themes=edhrec_themes,
                     commander_jobs=own_jobs,
                 ),
@@ -412,6 +438,7 @@ class DeckBuilder:
                 deck_size=deck_size,
                 gamechanger_limit=limit,
                 budget=budget,
+                commander_cost=commander_cost,
             )
             if selection is None or not isinstance(selection.get("picks"), (list, dict)):
                 raise DeckBuilderError(self._llm_failure_message("deck"))
@@ -458,7 +485,10 @@ class DeckBuilder:
         colors = identity & set("WUBRG")
         if request.bracket >= MAX_BASICS_MIN_BRACKET and len(colors) >= 2:
             lands = await self._fixing_lands(
-                colors, pool.cards, banned_list | gamechangers | {c.name.lower() for c in decklist}, budget
+                colors,
+                pool.cards,
+                banned_list | gamechangers | {c.name.lower() for c in decklist},
+                card_price_cap(budget),
             )
             if request.bracket >= UPGRADE_MIN_BRACKET:
                 # Bracket 3+ mana bases: lands that always enter tapped make way for
@@ -473,7 +503,12 @@ class DeckBuilder:
             budget_swaps, total = await self._apply_budget(
                 decklist, budget, pool.cards, pool_data, command_cards, banned_list | gamechangers, notes
             )
-            notes.extend(budget_note(budget, total, budget_swaps))
+            if deck_budget is not None and commander_cost is not None and commander_cost + MIN_BUDGET > deck_budget:
+                notes.append(
+                    f"Budget: the command zone alone costs ${commander_cost:.2f} of your "
+                    f"${deck_budget:.2f} budget, so the 99 were kept as cheap as possible."
+                )
+            notes.extend(budget_note(budget, total, budget_swaps, commander_cost, deck_budget))
         notes.extend(_exploration_note(pool, decklist))
         if credited:
             notes.append(
@@ -593,7 +628,7 @@ class DeckBuilder:
             theme_candidates = render_revision_candidates(
                 pool,
                 {card.name for card in request.previous_decklist} | ctx.cut_block,
-                include_prices=ctx.budget is not None,
+                include_prices=ctx.budget is not None or ctx.add_budget is not None,
             )
             # How much EDHREC play each current card sees, so "cut the generic cards"
             # doesn't cut the deck's proven pieces (Skullclamp in a token deck...).
@@ -614,6 +649,7 @@ class DeckBuilder:
             theme_candidates=theme_candidates,
             budget=ctx.budget,
             current_total=ctx.current_total,
+            add_budget=ctx.add_budget,
             avoid_queries=ctx.avoid_queries,
             locked_cards=sorted(ctx.locked),
             cut_cards=sorted(name for name in ctx.prior_cut if name.strip().lower() in ctx.cut_block),
@@ -694,7 +730,7 @@ class DeckBuilder:
                 _direction_plan(ctx.prior_plan, ctx.direction, notes)
                 if ctx.direction is not None and llm_result is not None
                 else _next_plan(ctx.prior_plan, llm_result, notes),
-                ctx.budget,
+                ctx.plan_budget,
                 # A kept card stays protected as long as it's in the deck.
                 [name for name in ctx.kept_cards if name.lower() in final_keys],
                 _next_cut_cards(ctx.prior_cut, substitutions, ctx.requested_cuts, final_keys),
@@ -818,6 +854,12 @@ class DeckBuilder:
         budget = parse_budget(request.change_request)
         if budget is None and not removes_budget(request.change_request):
             budget = (prior_plan.budget if prior_plan else None) or parse_budget(request.prompt)
+        # The budget box caps only what this revision adds; the deck's own cap waits
+        # on the plan for revisions made without it.
+        add_budget = request.upgrade_budget
+        plan_budget = budget
+        if add_budget is not None:
+            budget = None
         # Cards the user brought back by reverting a swap stay in the deck, unless this
         # change request names one of them (then the user is asking about it directly).
         kept_cards = _kept_cards(prior_plan, request.previous_decklist)
@@ -859,6 +901,8 @@ class DeckBuilder:
             avoid_queries=avoid_queries,
             budget=budget,
             current_total=current_total,
+            add_budget=add_budget,
+            plan_budget=plan_budget,
             kept_cards=kept_cards,
             locked=locked,
             prior_cut=prior_cut,
@@ -889,7 +933,7 @@ class DeckBuilder:
                 ctx.banned_list,
                 ctx.gamechangers,
                 ctx.gamechanger_limit,
-                max_card_price=card_price_cap(ctx.budget),
+                max_card_price=ctx.card_cap,
                 avoid_queries=ctx.avoid_queries,
                 bracket=ctx.request.bracket,
                 theme_recommendations=ctx.theme_recommendations,
@@ -945,7 +989,7 @@ class DeckBuilder:
                 | ctx.banned_list
                 | ctx.gamechangers,
                 prefetched_cards,
-                card_price_cap(ctx.budget),
+                ctx.card_cap,
             )
         llm_result = _apply_listed_swaps(
             llm_result, previous_payload, ctx.deck_size, multi_copy=_multi_copy_names(prefetched_cards)
@@ -975,7 +1019,7 @@ class DeckBuilder:
                 ignored,
                 pool.cards,
                 {c.name.lower() for c in decklist} | excluded,
-                card_price_cap(ctx.budget),
+                ctx.card_cap,
                 notes,
             )
             if forced:
@@ -1012,6 +1056,10 @@ class DeckBuilder:
         decklist = await self._balance_basics(decklist, command_cards, notes)
         if ctx.budget is not None:
             decklist, substitutions = await self._enforce_revision_budget(
+                ctx, decklist, substitutions, forced, prefetched_cards, notes
+            )
+        if ctx.add_budget is not None:
+            decklist, substitutions = await self._enforce_add_budget(
                 ctx, decklist, substitutions, forced, prefetched_cards, notes
             )
         substitutions = _reconcile_substitutions(substitutions, ctx.previous_payload, decklist)
@@ -1056,7 +1104,7 @@ class DeckBuilder:
             just_added | ctx.locked,
             fill_to_target=ctx.upgrade or _QUALITY_WORDS.search(ctx.change_request) is not None,
             change_request=ctx.change_request,
-            max_price=card_price_cap(ctx.budget),
+            max_price=ctx.card_cap,
             notes=notes,
             strong=ctx.gamechangers,
         )
@@ -1079,7 +1127,7 @@ class DeckBuilder:
         if len(identity) < 2:
             return []
         pool = ctx.theme_pool.cards if ctx.theme_pool else []
-        lands = await self._fixing_lands(identity, pool, excluded | {c.name.lower() for c in decklist}, ctx.budget)
+        lands = await self._fixing_lands(identity, pool, excluded | {c.name.lower() for c in decklist}, ctx.card_cap)
         swaps = mana_base_swaps(decklist, lands, identity, ctx.locked, ctx.request.bracket, notes)
         # Then basics become duals, up to a bracket 3-4 count of lands that fix colors.
         return swaps + basics_to_duals(decklist, lands, identity, ctx.request.bracket, notes)
@@ -1089,7 +1137,7 @@ class DeckBuilder:
         identity: set[str],
         pool_cards: Iterable[Any],
         blocked: set[str],
-        budget: Optional[float],
+        max_price: Optional[float],
     ) -> list[dict[str, Any]]:
         """Untapped (or conditionally tapped) lands for 2+ of the deck's colors: the ones
         this commander's decks play (pool) first, then the most played in its colors."""
@@ -1101,7 +1149,7 @@ class DeckBuilder:
             logger.warning("Dual land search failed: %s", exc)
         seen: set[str] = set()
         unique = [d for d in results if not ((n := (d.get("name") or "").lower()) in seen or seen.add(n))]
-        return upgrade_lands(unique, identity, {name.lower() for name in blocked}, card_price_cap(budget))
+        return upgrade_lands(unique, identity, {name.lower() for name in blocked}, max_price)
 
     async def _enforce_revision_budget(
         self,
@@ -1147,6 +1195,49 @@ class DeckBuilder:
         )
         substitutions = _record_budget_swaps(substitutions, budget_swaps, budget)
         notes.extend(budget_note(budget, total, budget_swaps))
+        return decklist, substitutions
+
+    async def _enforce_add_budget(
+        self,
+        ctx: _RevisionContext,
+        decklist: list[MagicCard],
+        substitutions: list[DeckSubstitution],
+        forced: list[DeckSubstitution],
+        prefetched_cards: dict[str, dict[str, Any]],
+        notes: list[str],
+    ) -> tuple[list[MagicCard], list[DeckSubstitution]]:
+        """The budget box on a revision: the cards added (lands included) must fit it;
+        cuts free up nothing. The priciest additions become cheaper same-job cards, or
+        their swaps are undone."""
+        add_budget = ctx.add_budget
+        assert add_budget is not None
+        notes[:] = strip_llm_budget_claims(notes)
+        pool_cards = ctx.theme_pool.cards if ctx.theme_pool else []
+        pool_data = {card.key: card.data for card in pool_cards}
+        await self._hydrate_cards(
+            [card for card in decklist if price_of(card) is None and card.name not in _BASIC_NAMES],
+            prefetched_cards,
+        )
+        decklist, substitutions, stand_ins = _enforce_add_budget(
+            decklist,
+            substitutions,
+            ctx.previous_payload,
+            {**pool_data, **prefetched_cards},
+            add_budget,
+            notes,
+            candidates=pool_cards,
+            excluded=ctx.banned_list | ctx.gamechangers | ctx.cut_block,
+            keep_swaps=forced,
+        )
+        if stand_ins:
+            await self._hydrate_cards(stand_ins, pool_data)
+        decklist = await self._balance_basics(decklist, ctx.command_cards, notes)
+        spent = added_cost(ctx.previous_payload, decklist)
+        state = "of your" if spent <= add_budget else "- over your"
+        notes.append(
+            f"Upgrade budget: the cards added cost ${spent:.2f} {state} ${add_budget:.2f} "
+            "(cards taken out don't count toward it)."
+        )
         return decklist, substitutions
 
     async def _apply_budget(

@@ -1,10 +1,12 @@
 """Deck budgets: read a dollar cap from the user's words and enforce it in code.
 
-A budget is treated as a hard cap on the 99 (the commanders are not counted - the
-same total the UI shows as "Total price"). Prompts tell the LLM about it, but the
-model's own arithmetic is not trusted: after a build or revision, ``enforce_budget``
-swaps the most expensive cards for cheaper candidates that do the same job until the
-deck fits.
+A budget from the concept or a change request is a hard cap on the 99 (commanders not
+counted). The budget box overrides it: for a build it covers the whole deck, so the 99
+get what the commanders leave; for a revision it caps what the ADDED cards cost (cuts
+free up nothing - see ``swaps._enforce_add_budget``). Prompts tell the LLM about it,
+but the model's own arithmetic is not trusted: after a build or revision,
+``enforce_budget`` swaps the most expensive cards for cheaper candidates that do the
+same job until the deck fits.
 """
 from __future__ import annotations
 
@@ -22,6 +24,8 @@ MAX_BUDGET = 100_000.0
 # of the budget, so the model is never offered a card that would blow it.
 MAX_CARD_SHARE = 0.10
 MIN_CARD_CAP = 1.0
+# Per-card ceiling for an upgrade budget: one added card may use a quarter of it.
+ADD_CARD_SHARE = 0.25
 # Price assumed for a basic land before it is hydrated.
 BASIC_PRICE_ESTIMATE = 0.30
 
@@ -120,17 +124,44 @@ def card_price_cap(budget: Optional[float]) -> Optional[float]:
     return max(MIN_CARD_CAP, round(budget * MAX_CARD_SHARE, 2))
 
 
-def budget_instructions(budget: Optional[float], current_total: Optional[float] = None) -> str:
-    """Prompt text for a hard budget (empty when there is none)."""
+def add_card_cap(add_budget: Optional[float]) -> Optional[float]:
+    """The most a single added card may cost under an upgrade budget."""
+    if add_budget is None:
+        return None
+    return max(MIN_CARD_CAP, round(add_budget * ADD_CARD_SHARE, 2))
+
+
+def budget_instructions(
+    budget: Optional[float],
+    current_total: Optional[float] = None,
+    commander_cost: Optional[float] = None,
+    add_budget: Optional[float] = None,
+) -> str:
+    """Prompt text for a hard budget (empty when there is none).
+
+    ``commander_cost`` is set when the budget box gave a whole-deck budget (``budget`` is
+    then what the 99 may cost); ``add_budget`` caps what a revision's additions cost.
+    """
+    if add_budget is not None:
+        return (
+            f"UPGRADE BUDGET: everything this revision adds may cost at most ${add_budget:.2f} "
+            "in total (USD) - your additions plus any lands the server adds for the mana base, "
+            "so leave room; cards you remove free up nothing. Spend it where it matters most - "
+            "the server replaces or undoes the priciest additions if it goes over.\n"
+        )
     if budget is None:
         return ""
-    per_card = budget / 99
+    whole = (
+        f"the whole deck may cost ${budget + commander_cost:.2f} and the commander costs "
+        f"${commander_cost:.2f}, so "
+        if commander_cost is not None
+        else ""
+    )
     text = (
-        f"HARD BUDGET: the 99 cards (commanders not counted) must total at most ${budget:.2f} "
-        f"- about ${per_card:.2f} per card on average. Card prices are shown in USD. This is "
-        "an absolute cap: prefer cheaper cards that do the same job, and spend the money on "
-        "the cards that matter most to the concept. The server checks the real total and "
-        "replaces the most expensive cards if the deck goes over.\n"
+        f"HARD BUDGET: {whole}the 99 cards (commanders not counted) must total at most "
+        f"${budget:.2f} - about ${budget / 99:.2f} per card on average. Prices are in USD. "
+        "Prefer cheaper cards that do the same job and spend on the cards that matter most; "
+        "the server checks the real total and replaces the priciest cards if it goes over.\n"
     )
     if current_total is not None:
         headroom = budget - current_total
@@ -345,8 +376,17 @@ def replacement_for(
     return max(options, key=lambda c: (bool(roles & (c.roles | c.jobs)), "theme" in c.roles, c.score()))
 
 
-def budget_note(budget: Optional[float], total: float, swaps: list[tuple[MagicCard, MagicCard]]) -> list[str]:
-    """User-facing notes: the real total against the cap, plus any budget swaps made."""
+def budget_note(
+    budget: Optional[float],
+    total: float,
+    swaps: list[tuple[MagicCard, MagicCard]],
+    commander_cost: Optional[float] = None,
+    deck_budget: Optional[float] = None,
+) -> list[str]:
+    """User-facing notes: the real total against the cap, plus any budget swaps made.
+
+    With ``deck_budget`` (the budget box on a build) the total includes the commanders.
+    """
     if budget is None:
         return []
     notes: list[str] = []
@@ -358,7 +398,15 @@ def budget_note(budget: Optional[float], total: float, swaps: list[tuple[MagicCa
             f"Budget: swapped {len(swaps)} card(s) for cheaper ones that do the same job to stay "
             f"under ${budget:.2f}: {listed}{'...' if len(swaps) > 10 else ''}."
         )
-    if total <= budget:
+    if deck_budget is not None:
+        cost = commander_cost or 0.0
+        whole = total + cost
+        state = "of your" if whole <= deck_budget else "- still over your"
+        notes.append(
+            f"Budget: the deck costs ${whole:.2f} {state} ${deck_budget:.2f} budget "
+            f"(${cost:.2f} for the command zone, ${total:.2f} for the 99)."
+        )
+    elif total <= budget:
         notes.append(f"Budget: the 99 cost ${total:.2f} of your ${budget:.2f} cap (commanders not counted).")
     else:
         notes.append(

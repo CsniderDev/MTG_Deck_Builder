@@ -275,12 +275,23 @@ Synergy = generally popular with the commander) and tags `[on-theme]` role cards
 **Budgets are enforced in code** (`services/budget.py`). `parse_budget` reads a cap from the concept
 ("around the 100 dollar budget range" -> 100), or from a change request ("get it under $75"; "ignore
 the budget" lifts it); it is stored on `DeckPlan.budget` and kept across revisions. The cap covers the
-99 only (commanders excluded), matching the UI's "Total price". Builds drop pool cards above 10% of the
+99 only (commanders excluded). Builds drop pool cards above 10% of the
 budget and show prices; after assembly `enforce_budget` swaps the priciest cards for cheaper ones that
 share a role (on-theme first; lands fall back to basics). Revamps send the current total and headroom,
 then `_revert_costly_swaps` replaces an over-budget addition with a cheaper same-role card (or undoes the
 swap), and remaining overage is fixed by `enforce_budget`, shown as "Budget:" swaps. LLM notes that
 state budget totals are dropped; the server reports the real total.
+
+**The budget box overrides that** (`BuildDeckRequest.budget`, `RevampDeckRequest.upgrade_budget`; empty =
+the rules above, and the placeholder says so). A build's box covers the WHOLE deck: the 99's cap is the box
+minus the commanders' prices (at least `MIN_BUDGET`), the prompts get `commander_cost`, and the note reports
+"the deck costs $X of your $Y budget". A revision's box (the existing-decklist form, or the revamp panel)
+caps only what the revision ADDS - LLM swaps, role refills, mana-base and basics-to-duals lands, land-floor
+basics - and cuts free up nothing: a $50 cut leaves a $200 upgrade budget at $200. `ctx.budget` is then None
+(the deck's own cap waits on the plan, `ctx.plan_budget`), candidates use `add_card_cap` (25% of it per
+card), and `swaps._enforce_add_budget` (run last in `_finish_revision`) turns the priciest addition into a
+cheaper same-job card or undoes its swap until `added_cost` fits; swaps for requested cuts are only made
+cheaper. The UI's "Deck price" includes the commanders ("$X for the 99" below it).
 
 **Reverted cards are kept.** "Revert this swap" (client-side, `applySubstitutionRevert`) adds the
 restored nonbasic cards to `DeckPlan.kept_cards`. Revamp treats them as locked unless the change
@@ -323,6 +334,9 @@ wording and 5 for group wording like "the generic ramp"), stated in the prompt (
 Each current card is sent with its EDHREC `played` share (`card_pool.with_play_shares`, e.g. "theme 78%,
 edh 64%") so "cut the generic cards" doesn't cut proven pieces like Skullclamp in a token deck. Candidates (`render_revision_candidates`) always include on-theme,
 fresh (new/gem/researched), EDHREC-proven and per-role sections, so "more removal" has real options.
+The revamp prompt sends the current deck one line per card (`llm._decklist_lines`: "1 Sol Ring (Ramp;
+roles: ramp; played: edh 85%)") rather than JSON, and no banned list - every addition is checked on
+Scryfall anyway. Prompts are kept short on purpose: each rule is stated once (tests assert key phrases).
 Revamp uses the name-based single-call flow and drops cards that fail validation;
 `_resolve_removed_names` first maps the model's "removed" names onto the deck's spelling (front face
 of DFCs, curly quotes, case) - an unmatched removal used to silently void the swap. If the applied
@@ -352,7 +366,8 @@ colors from a Scryfall `t:land -t:basic id<=` search, most played first, within 
 `merge_chained_swaps` folds a server fix of a card the model just added into the model's swap. Then
 `basics_to_duals` converts basics (most plentiful first) to the remaining fixing lands until the deck is at
 `deck_roles.MAX_BASICS` (2 colors: 16, 3: 9, 4: 7, 5: 5 - a 3-color deck runs about 3 of each basic), keeping
-at least 2 per color and one per card that searches for basics (Cultivate, fetches).
+at least 1 per color and one per card that searches for basics (Cultivate, fetches). `_balance_basic_lands`
+also gives every identity color at least one basic, even one no spell's cost needs.
 `_reconcile_substitutions` shows whichever basic actually left, since basic balancing runs afterwards.
 `is_slow_land` only counts plain mana lands (enters tapped, taps for mana, a life/scry/chosen-color rider, or
 fetching basics); utility lands that enter tapped (Memorial to Glory, Windbrisk Heights, bounce lands) stay.
@@ -431,7 +446,7 @@ commander/bracket/prompt), and `previousLibraryForCurrentDeck` (a snapshot of th
 revamp, used only for substitution reverts). `types.ts` mirrors `backend/app/models/schemas.py` — keep them in
 sync when the API contract changes.
 
-**Saved across refreshes, cancelled on close.** `persist.ts` saves the working state in `localStorage` (both forms including unsubmitted text, the current deck, `previousLibraryForCurrentDeck`, the draft change request; never a Turnstile token) and `App.tsx` restores it on load. Build/revision requests carry an `AbortSignal` that a `pagehide` listener aborts, and the server's `_run_while_connected` (`main.py`) polls `request.is_disconnected()` and cancels the build - LLM calls included - when the client goes away. That only works with pure-ASGI middleware: keep `SecurityHeadersMiddleware` and `SlowAPIASGIMiddleware`, never `@app.middleware("http")`/`BaseHTTPMiddleware`, which hide the disconnect from the route.
+**Saved across refreshes, cancelled on close.** `persist.ts` saves the working state in `localStorage` (both forms including unsubmitted text and budgets, the current deck, `previousLibraryForCurrentDeck`, the draft change request and upgrade budget; never a Turnstile token) and `App.tsx` restores it on load. Build/revision requests carry an `AbortSignal` that a `pagehide` listener aborts, and the server's `_run_while_connected` (`main.py`) polls `request.is_disconnected()` and cancels the build - LLM calls included - when the client goes away. That only works with pure-ASGI middleware: keep `SecurityHeadersMiddleware` and `SlowAPIASGIMiddleware`, never `@app.middleware("http")`/`BaseHTTPMiddleware`, which hide the disconnect from the route.
 
 ## Notes for future changes
 

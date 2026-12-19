@@ -893,6 +893,111 @@ async def test_build_with_budget_passes_it_on_and_reports_the_real_total():
 
 
 @pytest.mark.asyncio
+async def test_budget_box_covers_the_whole_deck_and_overrides_the_concept():
+    from app.services.budget import deck_total
+
+    class _PricedCommander(_PricedScryfall):
+        async def resolve_commander(self, name):
+            return {**(await super().resolve_commander(name)), "prices": {"usd": "20.00"}}
+
+    class _BudgetLLM(_StubLLM):
+        async def plan_deck(self, **kwargs):
+            self.plan_kwargs = kwargs
+            return {"strategy": "Clones.", "targets": {}, "theme_queries": ["otag:clone"]}
+
+        async def select_cards(self, **kwargs):
+            self.select_kwargs = kwargs
+            return {"picks": ["Card 1"], "explanation": "x"}
+
+    llm = _BudgetLLM(payload={})
+    builder = DeckBuilder(_PricedCommander(), _StubEDHRec(), llm)
+    deck = await builder.build(
+        BuildDeckRequest(commander="Atraxa", bracket=3, prompt="clones, budget around $500", budget=80)
+    )
+    # $80 for everything: the $20 commander leaves $60 for the 99.
+    assert llm.plan_kwargs["budget"] == 60.0 and llm.plan_kwargs["commander_cost"] == 20.0
+    assert llm.select_kwargs["budget"] == 60.0
+    assert deck_total(deck.decklist) <= 60.0
+    assert any(n.startswith("Budget: the deck costs $") and "of your $80.00 budget" in n for n in deck.notes)
+
+
+@pytest.mark.asyncio
+async def test_upgrade_budget_caps_what_is_added_and_cuts_free_up_nothing():
+    from app.models.schemas import DeckPlan
+
+    class _RecordingLLM(_StubLLM):
+        async def revamp_deck(self, **kwargs):
+            self.kwargs = kwargs
+            return {
+                "explanation": "Upgraded.",
+                "substitutions": [
+                    # Net +$50 - but the $80 card alone is over the $60 for new cards.
+                    {"removed": [{"name": "Pricey Ramp"}], "added": [{"name": "Pricey"}], "explanation": "Stronger."},
+                    {"removed": [{"name": "Card 0"}], "added": [{"name": "Card 70"}], "explanation": "Cheap."},
+                ],
+            }
+
+    previous = _priced_deck([MagicCard(name="Pricey Ramp", count=1, category="Ramp", price="30.00")])
+    llm = _RecordingLLM(payload={})
+    builder = DeckBuilder(_PricedScryfall(), _StubEDHRec(), llm)
+    result = await builder.revamp(
+        RevampDeckRequest(
+            commander="Atraxa",
+            bracket=3,
+            previous_decklist=previous,
+            change_request="make it stronger",
+            upgrade_budget=60,
+            plan=DeckPlan(strategy="Clones.", budget=600.0),
+        )
+    )
+    assert llm.kwargs["add_budget"] == 60 and llm.kwargs["budget"] is None
+    names = {c.name for c in result.decklist}
+    assert "Pricey" not in names and "Pricey Ramp" in names
+    assert "Card 70" in names
+    assert any("Upgrade budget: undid 1 swap" in n and "Pricey Ramp -> Pricey" in n for n in result.notes)
+    spent = next(n for n in result.notes if n.startswith("Upgrade budget: the cards added cost $"))
+    assert "of your $60.00" in spent  # role refills count too, all within the cap
+    assert result.plan.budget == 600.0  # the deck's own cap waits for later revisions
+
+
+def test_upgrade_budget_undoes_a_pricey_land_swap_instead_of_a_worse_land():
+    from app.models.schemas import DeckSubstitution
+    from app.services.card_pool import PoolCard
+    from app.services.swaps import _enforce_add_budget
+
+    previous = [{"name": "Swamp", "count": 10}, {"name": "Sol Ring", "count": 1}]
+    deck = [
+        MagicCard(name="Swamp", count=9, type_line="Basic Land - Swamp", price="0.25"),
+        MagicCard(name="Marsh Flats", type_line="Land", price="33.00"),
+        MagicCard(name="Sol Ring", type_line="Artifact", price="2.00"),
+    ]
+    swap = DeckSubstitution(
+        removed=[MagicCard(name="Swamp", count=1)], added=[MagicCard(name="Marsh Flats", count=1)], explanation="Fixing."
+    )
+    cheap_land = PoolCard(
+        id=1, data={"name": "Windbrisk Heights", "type_line": "Land", "prices": {"usd": "0.24"}}, roles={"land"}
+    )
+    notes = []
+    deck, kept, stand_ins = _enforce_add_budget(deck, [swap], previous, {}, 10.0, notes, candidates=[cheap_land])
+    counts = {c.name: c.count for c in deck}
+    assert counts == {"Swamp": 10, "Sol Ring": 1}  # the basic came back; no one-color utility land
+    assert kept == [] and stand_ins == []
+    assert any("undid 1 swap" in n for n in notes)
+
+
+def test_added_cost_counts_only_new_copies():
+    from app.services.swaps import added_cost
+
+    previous = [{"name": "Sol Ring", "count": 1}, {"name": "Forest", "count": 10}]
+    final = [
+        MagicCard(name="Sol Ring", price="2.00"),
+        MagicCard(name="Forest", count=11, price="0.25"),
+        MagicCard(name="Rhystic Study", price="40.00"),
+    ]
+    assert added_cost(previous, final) == 40.25
+
+
+@pytest.mark.asyncio
 async def test_revamp_undoes_swaps_that_break_the_budget():
     from app.models.schemas import DeckPlan
 

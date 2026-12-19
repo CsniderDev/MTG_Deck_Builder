@@ -283,6 +283,7 @@ describe('App', () => {
     await user.click(screen.getByRole('tab', { name: /start from existing decklist/i }));
     await user.type(screen.getByLabelText(/commander/i), 'Atraxa');
     await user.type(screen.getByLabelText(/what should the ai do to this deck/i), 'power it down');
+    await user.type(screen.getByLabelText(/upgrade budget/i), '200');
     await user.type(screen.getByLabelText(/existing decklist/i), '1 Atraxa, Praetors\' Voice{enter}1 Sol Ring');
     await user.click(screen.getByRole('button', { name: /revise decklist/i }));
 
@@ -296,6 +297,9 @@ describe('App', () => {
     expect(body.previous_version).toBe(0);
     expect(body.change_request).toBe('power it down');
     expect(body.previous_decklist).toEqual([{ name: 'Sol Ring', count: 1 }]);
+    // The budget box caps what the revision adds.
+    expect(body.upgrade_budget).toBe(200);
+    expect(body).not.toHaveProperty('budget');
   });
 
   it('strips trailing set code and collector number noise from pasted decklists', async () => {

@@ -52,6 +52,9 @@ class BuildDeckRequest(BaseModel):
     secondary_commander: Optional[str] = Field(default=None, max_length=200)
     bracket: BracketLevel
     prompt: str = Field(default="", max_length=4000)
+    # The budget box: what the whole deck may cost (USD), commanders and basics included.
+    # Overrides a budget written in the prompt; empty keeps that behaviour.
+    budget: Optional[float] = Field(default=None, gt=0, le=100000)
     gamechangers: list[str] = Field(default_factory=list, max_length=500)
     banned_list: list[str] = Field(default_factory=list, max_length=500)
     turnstile_token: Optional[str] = Field(default=None, max_length=4000)
@@ -94,6 +97,9 @@ class RevampDeckRequest(BaseModel):
     previous_version: int = 1
     previous_decklist: list[MagicCard] = Field(..., max_length=300)
     change_request: str = Field(..., min_length=1, max_length=4000)
+    # The budget box: what the cards this revision ADDS may cost in total (USD), lands
+    # included; cutting cards frees up nothing. Empty keeps the deck's own budget rules.
+    upgrade_budget: Optional[float] = Field(default=None, gt=0, le=100000)
     turnstile_token: Optional[str] = Field(default=None, max_length=4000)
     # The plan returned with the deck being revised; omitted for imported decks, in
     # which case the revision infers one and returns it.

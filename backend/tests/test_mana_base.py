@@ -98,13 +98,13 @@ def test_balance_redistributes_even_basics_to_match_pips():
     assert "R 40%" in notes[0]
 
 
-def test_balance_adds_missing_basic_types_and_drops_unused_ones():
+def test_balance_adds_missing_basic_types_and_keeps_one_of_each():
     deck = [_spell("Red spell", "{R}{R}{R}"), _spell("Green spell", "{G}"), _basic("Island", 8)]
     commander = {"color_identity": ["U", "R", "G"], "mana_cost": "{3}"}
     added = _balance_basic_lands(deck, [commander], [])
     counts = {c.name: c.count for c in deck if c.category == "Land"}
-    # Island is in identity but no card needs blue, so it's dropped entirely.
-    assert counts == {"Mountain": 6, "Forest": 2}
+    # No card needs blue, but every identity color keeps one basic.
+    assert counts == {"Island": 1, "Mountain": 6, "Forest": 1}
     assert {c.name for c in added} == {"Mountain", "Forest"}
 
 
@@ -129,7 +129,7 @@ def test_balance_does_not_touch_wastes_or_nonbasic_lands():
     ]
     _balance_basic_lands(deck, [{"color_identity": ["R", "W"]}], [])
     counts = {c.name: c.count for c in deck if c.name != "Bolt"}
-    assert counts == {"Wastes": 3, "Command Tower": 1, "Mountain": 4}
+    assert counts == {"Wastes": 3, "Command Tower": 1, "Plains": 1, "Mountain": 3}
 
 
 # --- end to end through DeckBuilder ---------------------------------------------
@@ -298,12 +298,12 @@ def test_balance_accounts_for_nonbasic_sources():
     ]
     notes = []
     _balance_basic_lands(deck, [{"color_identity": ["R", "G", "U"], "mana_cost": "{3}"}], notes)
-    counts = {c.name: c.count for c in deck if c.name in {"Mountain", "Forest"}}
-    # Green already has 6 sources from duals, so red gets most basics: 8 Mountain +
-    # 2 Forest gives 8 red and 8 green sources - exactly the 50/50 demand.
-    assert counts == {"Mountain": 8, "Forest": 2}
+    counts = {c.name: c.count for c in deck if c.name in {"Mountain", "Forest", "Island"}}
+    # Green already has 6 sources from duals, so red gets most basics; blue (no pips)
+    # still keeps one Island.
+    assert counts == {"Mountain": 8, "Forest": 1, "Island": 1}
     assert "after counting nonbasic lands, mana rocks and dorks" in notes[0]
-    assert "Colored sources now: R 8, G 8" in notes[0]
+    assert "Colored sources now: R 8, G 7" in notes[0]
 
 
 # --- land-count guard ---------------------------------------------------------------

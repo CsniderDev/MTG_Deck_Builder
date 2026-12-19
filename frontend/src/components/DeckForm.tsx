@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import BudgetField, { parseBudget } from './BudgetField';
 import CommanderAutocomplete from './CommanderAutocomplete';
 import TurnstileWidget from './TurnstileWidget';
 import { fetchCommanderCompanionOptions } from '../api';
@@ -39,6 +40,7 @@ export default function DeckForm({
   const [commander, setCommander] = useState<string>(initial?.commander ?? '');
   const [bracket, setBracket] = useState<BracketLevel>(initial?.bracket ?? 2);
   const [prompt, setPrompt] = useState<string>(initial?.prompt ?? '');
+  const [budget, setBudget] = useState<string>(initial?.budget != null ? String(initial.budget) : '');
   const [decklistText, setDecklistText] = useState<string>(initial?.decklist_text ?? '');
   const [secondaryCommander, setSecondaryCommander] = useState<string>(initial?.secondary_commander ?? '');
   const [secondaryLabel, setSecondaryLabel] = useState<string>('');
@@ -49,6 +51,7 @@ export default function DeckForm({
     setCommander(initial?.commander ?? '');
     setBracket(initial?.bracket ?? 2);
     setPrompt(initial?.prompt ?? '');
+    setBudget(initial?.budget != null ? String(initial.budget) : '');
     setDecklistText(initial?.decklist_text ?? '');
     setSecondaryCommander(initial?.secondary_commander ?? '');
   }, [initial, mode]);
@@ -66,11 +69,12 @@ export default function DeckForm({
       secondary_commander: secondaryCommander || undefined,
       bracket,
       prompt,
+      budget: parseBudget(budget),
       ...(mode === 'existing' ? { decklist_text: decklistText } : {}),
     });
     // onDraftChange is a callback prop; reporting on its identity changes isn't needed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [commander, secondaryCommander, bracket, prompt, decklistText, mode]);
+  }, [commander, secondaryCommander, bracket, prompt, budget, decklistText, mode]);
 
   useEffect(() => {
     const trimmedCommander = commander.trim();
@@ -113,12 +117,14 @@ export default function DeckForm({
       prompt: prompt.trim(),
       turnstile_token: turnstileToken || undefined,
     };
+    const budgetValue = parseBudget(budget);
+    if (budgetValue !== undefined) commonValues.budget = budgetValue;
     // Commander lines in a pasted list are dropped when App parses it (parseDecklistText).
     onSubmit(isExistingMode ? { ...commonValues, decklist_text: decklistText.trim() } : commonValues);
   }
 
   return (
-    <form className="deck-form" onSubmit={handleSubmit}>
+    <form className="deck-form panel" onSubmit={handleSubmit}>
       <label className="field">
         <span>Commander</span>
         <CommanderAutocomplete
@@ -144,7 +150,7 @@ export default function DeckForm({
       </label>
 
       {secondaryOptions.length > 0 && (
-        <label className="field">
+        <label className="field field--full">
           <span>{secondaryLabel || 'Secondary commander / background'}</span>
           <CommanderAutocomplete
             value={secondaryCommander}
@@ -156,7 +162,24 @@ export default function DeckForm({
         </label>
       )}
 
-      <label className="field">
+      <BudgetField
+        id={isExistingMode ? 'existing-budget' : 'build-budget'}
+        value={budget}
+        onChange={setBudget}
+        label={isExistingMode ? 'Upgrade budget' : 'Budget'}
+        hint={
+          isExistingMode
+            ? "Caps what the cards added cost, lands included. Cards taken out don't add to it."
+            : 'Covers the whole deck: the command zone, the 99 and the basic lands.'
+        }
+        placeholder={
+          isExistingMode
+            ? 'Blank: a budget in your request, or no limit'
+            : 'Blank: a budget in your concept, or no limit'
+        }
+      />
+
+      <label className="field field--full">
         <span>{isExistingMode ? 'What should the AI do to this deck?' : 'Deck concept / prompt'}</span>
         <textarea
           rows={isExistingMode ? 4 : 5}
@@ -171,7 +194,7 @@ export default function DeckForm({
       </label>
 
       {isExistingMode && (
-        <label className="field">
+        <label className="field field--full">
           <span>Existing decklist</span>
           <textarea
             rows={10}
@@ -182,15 +205,17 @@ export default function DeckForm({
         </label>
       )}
 
-      <TurnstileWidget onTokenChange={setTurnstileToken} />
-
-      <button
-        type="submit"
-        className="primary"
-        disabled={loading || !commander.trim() || (isExistingMode && (!prompt.trim() || !decklistText.trim()))}
-      >
-        {loading ? (isExistingMode ? 'Updating deck…' : 'Building deck…') : (isExistingMode ? 'Revise decklist' : 'Build deck')}
-      </button>
+      <div className="form-actions field--full">
+        <TurnstileWidget onTokenChange={setTurnstileToken} />
+        <button
+          type="submit"
+          className="primary"
+          disabled={loading || !commander.trim() || (isExistingMode && (!prompt.trim() || !decklistText.trim()))}
+        >
+          {loading && <span className="spinner" aria-hidden="true" />}
+          {loading ? (isExistingMode ? 'Updating deck…' : 'Building deck…') : (isExistingMode ? 'Revise decklist' : 'Build deck')}
+        </button>
+      </div>
     </form>
   );
 }

@@ -27,41 +27,33 @@ logger = logging.getLogger(__name__)
 
 
 _DECK_SCHEMA_INSTRUCTIONS = """
-Respond ONLY with a single JSON object, no prose, no markdown fences. Do NOT return the
-full decklist - return only the swaps; the server applies them to the current list. Schema:
+Respond ONLY with one JSON object (no markdown). Return only the swaps, not the full
+decklist - the server applies them. Schema:
 {
   "request_analysis": {
-    "asks": ["<each separate thing the user's change request asks for>"],
-    "cuts": ["<each current-deck card you will remove, with a 3-8 word reason>"],
-    "swap_count": <how many swaps you will make>
+    "asks": ["<each separate thing the change request asks for>"],
+    "cuts": ["<each current card you will remove, with a 3-8 word reason>"],
+    "swap_count": <number of swaps you will make>
   },
   "explanation": "<1-3 short paragraphs: what you changed and why>",
-  "notes": ["<optional short bullet>", "..."],
+  "notes": ["<optional short bullet>"],
   "substitutions": [
-    {
-      "removed": [{"name": "<card from the current decklist>", "count": <int>}],
-      "added": [{"name": "<added card>", "count": <int>}],
-      "explanation": "<why this change does what the user asked>"
-    }
+    {"removed": [{"name": "<card from the current decklist>", "count": <int>}],
+     "added": [{"name": "<new card>", "count": <int>}],
+     "explanation": "<why this change does what the user asked>"}
   ]
 }
 Rules:
-- Fill in request_analysis FIRST, then make the substitutions match it: every ask gets
-  swaps, and swap_count is the number of substitutions you return.
-- The deck stays at its current size (99 cards, or 98 with a partner/background): every
-  swap removes exactly as many cards as it adds, and "removed" cards must come from the
-  current decklist. Keep at least 35 lands - only swap a land for a land.
-- Use the commander's color identity only. Never include cards outside it.
-- Basic lands may repeat; every other card is singleton UNLESS its rules text allows
-  more copies (e.g. "A deck can have any number of cards named Hare Apparent"). To add
-  copies of such a card, give the number of new copies as "count".
-- When swapping lands, keep each color's share of colored sources close to its share
-  of colored mana symbols in the deck's spells.
-- Cards already in the user's deck are valid cards. Every card in the provided lists is
-  real and Commander-legal: this app handles Universes Beyond, alternate printed names and
-  sets newer than your training data. Never call a listed card a hallucination or
-  placeholder - judge a card you don't recognize by the rules text provided.
-- Use official Scryfall card names.
+- Fill in request_analysis FIRST; every ask gets swaps and swap_count matches the swaps.
+- Each swap removes exactly as many cards as it adds, and "removed" names are copied
+  exactly from the current decklist. Keep at least 35 lands: swap a land only for a land,
+  keeping each color's share of sources close to its share of the spells' mana symbols.
+- Only cards in the commander's color identity, by official Scryfall names. Basics may
+  repeat; every other card is singleton unless its rules text allows more copies (give the
+  number of new copies as "count").
+- Every card in the deck and in these lists is real and Commander-legal (Universes Beyond,
+  alternate names and sets newer than your training data included): never call one a
+  hallucination or placeholder - judge an unfamiliar card by its rules text.
 """.strip()
 
 
@@ -126,27 +118,29 @@ def _gamechanger_block(
         return ""
     names = sorted(set(gamechangers))
     if limit is None:
-        rule = (
-            "Game-changers are unrestricted at this bracket; include them as the "
-            "concept and curve dictate."
-        )
+        rule = "Game-changers are unrestricted at this bracket."
     elif limit == 0:
-        rule = (
-            "ZERO game-changers are allowed at this bracket. Do NOT include any "
-            "card from the list below."
-        )
+        rule = "ZERO game-changers allowed at this bracket - add none of these."
     else:
-        rule = (
-            f"AT MOST {limit} game-changer(s) are allowed at this bracket. "
-            f"Include no more than {limit} card(s) from the list below."
-        )
+        rule = f"AT MOST {limit} game-changer(s) allowed at this bracket, counting the deck's own."
     if bracket is not None:
         rule += _bracket_extra_rules(bracket)
-    return (
-        "Game-changer constraint:\n"
-        f"{rule}\n"
-        f"Official game-changer list: {', '.join(names)}\n\n"
-    )
+    return f"Game-changers: {rule}\nGame-changer list: {', '.join(names)}\n\n"
+
+
+def _decklist_lines(compact: list[dict[str, Any]]) -> str:
+    """One line per card: "1 Sol Ring (Ramp; roles: ramp; played: edh 85%; $1.20)"."""
+    lines = []
+    for card in compact:
+        details = [str(card["category"])] if card.get("category") else []
+        if card.get("roles"):
+            details.append(f"roles: {card['roles']}")
+        if card.get("played"):
+            details.append(f"played: {card['played']}")
+        if card.get("usd"):
+            details.append(f"${card['usd']}")
+        lines.append(f"{card['count']} {card['name']}" + (f" ({'; '.join(details)})" if details else ""))
+    return "\n".join(lines)
 
 
 def _compact_decklist_for_prompt(
@@ -329,6 +323,7 @@ class LLMService:
         budget: Optional[float] = None,
         edhrec_themes: Optional[list[dict[str, Any]]] = None,
         commander_jobs: Optional[Iterable[str]] = None,
+        commander_cost: Optional[float] = None,
     ) -> Optional[dict[str, Any]]:
         """Step 1 of a build: strategy, role counts, Scryfall theme searches, EDHREC themes.
 
@@ -371,7 +366,7 @@ class LLMService:
             f"Color identity: {ci}\n"
             f"Oracle text: {commander.get('oracle_text') or '(none)'}\n\n"
             f"Bracket {bracket}: {bracket_description} Game-changers allowed: {gc_rule}.\n"
-            f"{budget_instructions(budget)}"
+            f"{budget_instructions(budget, commander_cost=commander_cost)}"
             + (
                 f"USER'S DECK CONCEPT (a hard requirement, not a suggestion): {concept}\n\n"
                 if concept
@@ -389,47 +384,40 @@ class LLMService:
             '  "edhrec_themes": ["<slug of an EDHREC theme above that IS the concept>"]\n'
             "}\n"
             "Rules:\n"
-            "- The concept decides what the deck is. If it names a specific or niche plan (e.g. "
-            "\"only clones and copies of the commander\", \"strictly enchantments\"), build THAT "
-            "plan and nothing else - even if the commander is usually built another way. Use "
-            "the commander's other abilities only where they directly help the concept.\n"
-            "- strategy: restate the concept faithfully. Do not add themes the user didn't ask "
-            "for (tribal types, counters, tokens...) unless they are needed to make the concept work. "
-            "Say concretely how the deck wins - the board or resources it builds and what kind of "
-            "card turns that into a win (e.g. \"Sagas finishing each turn drain the table through "
-            "Narci, Fable Singer\", \"a wide rabbit board plus an overrun\"). Never describe the win "
-            "with words like overwhelm, massive, unstoppable, relentless, dominate or a "
-            "commanding board state - name the mechanism that takes the opponents' life totals "
-            "to zero (or wins outright).\n"
-            "- targets are card counts for a 99-card deck; cards for the theme fill the rest, "
-            "which should leave 25-35 cards for the strategy. Typical: lands 36-38 (at least 35; "
-            "28 + 2 per color + the average mana value is a good estimate, a little lower for a "
+            "- The concept decides what the deck is. A specific or niche plan (\"only clones and "
+            "copies of the commander\", \"strictly enchantments\") means THAT plan only, even if "
+            "the commander is usually built another way; use its other abilities only where they "
+            "help the concept.\n"
+            "- strategy: restate the concept faithfully - no themes the user didn't ask for unless "
+            "the concept needs them - and say concretely how the deck wins: what it builds and what "
+            "turns that into a win (\"Sagas finishing each turn drain the table through Narci, "
+            "Fable Singer\"; \"a wide rabbit board plus an overrun\"). Never describe the win with "
+            "overwhelm, massive, unstoppable, relentless, dominate or \"a commanding board state\" "
+            "- name the mechanism "
+            "that takes the opponents' life totals to zero (or wins outright).\n"
+            "- targets: card counts for the 99, leaving 25-35 for the strategy. Typical: lands "
+            "36-38 (at least 35; about 28 + 2 per color + the average mana value, a bit lower for a "
             "very low curve with lots of cheap ramp), ramp 10-12 (more with 3+ colors or an "
-            "expensive commander), draw 8-10, removal 6-8 (targeted removal and counterspells), "
-            "wipe 2-3 (0-1 for a creature or token deck that symmetric wipes would hurt), "
-            f"protection 2-4, finisher {defaults['finisher']} - {_finisher_rule(bracket)} "
-            "creatures: how many creatures the plan wants (25-30 typical, 30-35 for tribal, "
-            "tokens or combat decks, 10-20 for spellslinger or control). Adjust for the bracket, "
-            "curve and concept. A card that does two jobs (Solemn Simulacrum: ramp and draw) "
-            "counts toward both - the server credits it twice, so give normal targets.\n"
+            "expensive commander), draw 8-10, removal 6-8 (counterspells included), wipe 2-3 (0-1 "
+            "for creature or token decks), protection 2-4, "
+            f"finisher {defaults['finisher']} - {_finisher_rule(bracket)} creatures: 25-30 typical, "
+            "30-35 for tribal, tokens or combat, 10-20 for spellslinger or control. Adjust for the "
+            "bracket, curve and concept. A double-duty card (Solemn Simulacrum: ramp and draw) "
+            "counts for both, so give normal targets.\n"
             f"{commander_line}"
-            "- theme_queries: 2-4 Scryfall search queries, EACH of which finds cards that directly "
-            "carry out the concept (or, with no concept, the commander's main plan), using "
-            "Scryfall syntax such as o:\"text\" (rules text), t:type, kw:keyword, otag:tag, "
-            "cmc<=3, pow>=4. Examples: o:proliferate, o:\"+1/+1 counter\" t:creature, t:goblin, "
-            "otag:clone, o:\"token that's a copy\", otag:sacrifice-outlet, o:\"{E}\" (energy). "
-            "Never add a query for a theme the concept doesn't call for.\n"
-            "- avoid_queries: 0-3 Scryfall queries for the themes this commander is commonly "
-            "built around that the user's concept does NOT ask for (e.g. for a clone-focused "
-            "deck of a commander that cares about Gods: t:god). Cards they find are removed "
-            "from the candidate pool unless a concept search also finds them. Leave it empty "
-            "when there is no concept or the concept is the commander's usual plan.\n"
-            "- edhrec_themes: 0-2 slugs, copied from the EDHREC theme list above, of themes that "
-            "match the concept (e.g. concept \"energy\" -> \"energy\"; \"hare apparent tokens\" -> "
-            "\"hare-apparent\"). Leave it empty if none match - never pick a theme the concept "
-            "doesn't ask for.\n"
-            "- Do NOT add color, format, legality or ordering filters to any query - the server "
-            "adds those. Keep each query short and specific.\n"
+            "- theme_queries: 2-4 Scryfall queries, EACH finding cards that directly carry out the "
+            "concept (or the commander's main plan without one): o:\"text\", t:type, kw:keyword, "
+            "otag:tag, cmc<=3, pow>=4 - e.g. o:proliferate, o:\"+1/+1 counter\" t:creature, "
+            "t:goblin, otag:clone, otag:sacrifice-outlet, o:\"{E}\" (energy).\n"
+            "- avoid_queries: 0-3 queries for themes this commander is usually built around that "
+            "the concept does NOT ask for (a clone deck of a commander that cares about Gods: "
+            "t:god); the pool drops what they find unless a concept search finds it too. Empty "
+            "without a concept or when the concept is the usual plan.\n"
+            "- edhrec_themes: 0-2 slugs copied from the EDHREC theme list that match the concept "
+            "(\"energy\" -> \"energy\"; \"hare apparent tokens\" -> \"hare-apparent\"); empty if "
+            "none match.\n"
+            "- No color, format, legality or ordering filters in queries (the server adds them). "
+            "Keep each query short.\n"
         )
         return await self._generate_json(prompt)
 
@@ -544,6 +532,7 @@ class LLMService:
         deck_size: int,
         gamechanger_limit: Optional[int] = None,
         budget: Optional[float] = None,
+        commander_cost: Optional[float] = None,
     ) -> Optional[dict[str, Any]]:
         """Step 2 of a build: choose cards from the numbered candidate pool."""
         if self._provider is None:
@@ -561,7 +550,7 @@ class LLMService:
             f"Commander: {commander.get('name')} (color identity {ci})\n"
             f"Oracle text: {commander.get('oracle_text') or '(none)'}\n"
             f"Bracket {bracket}: {bracket_description}\n"
-            f"{budget_instructions(budget)}"
+            f"{budget_instructions(budget, commander_cost=commander_cost)}"
             f"USER'S DECK CONCEPT (a hard requirement): {user_prompt or '(none)'}\n"
             f"Plan: {plan.get('strategy') or '(none)'}\n"
             f"Targets: {nonland} nonland cards - including about {targets['ramp']} ramp, "
@@ -570,7 +559,7 @@ class LLMService:
             f"{targets.get('finisher', 0)} finishers, and the rest for the theme - plus "
             f"{targets['lands']} lands in total."
             + (f" Aim for about {targets['creatures']} creatures." if targets.get("creatures") else "")
-            + f" Keep the spells' average mana value around 2.5-{curve_cap(bracket):.1f}.\n\n"
+            + "\n\n"
             "Respond ONLY with a JSON object:\n"
             "{\n"
             '  "picks": {\n'
@@ -583,90 +572,68 @@ class LLMService:
             f'    "theme": [<{targets["theme"]} pool numbers, plus the slots double-duty cards save>],\n'
             '    "lands": [<nonbasic land pool numbers>]\n'
             "  },\n"
-            '  "win_conditions": [{"card": <pool number of a finisher you picked>, "how": "<one '
-            'sentence: how this card wins the game in THIS deck>"}, "..."],\n'
+            '  "win_conditions": [{"card": <pool number of a picked card that wins games>, "how": '
+            '"<one sentence: how it wins in THIS deck>"}],\n'
             '  "win_summary": "<one sentence naming the main win conditions and how they end the '
             'game>",\n'
-            '  "explanation": "<2-4 paragraph plain-text explanation of the deck plan>",\n'
-            '  "notes": ["<optional short bullet>", "..."]\n'
+            '  "explanation": "<2-4 plain-text paragraphs on the deck plan>",\n'
+            '  "notes": ["<optional short bullet>"]\n'
             "}\n"
             "Rules:\n"
             f"- Pick {nonland} nonland cards in total (copies of [any number] cards count), each "
-            "list MOST IMPORTANT FIRST, using pool numbers (e.g. 12, not \"#12\" or a name). A "
-            "card goes in only one group. \"theme\" holds the creatures, synergy pieces and "
-            "payoffs that make this deck what it is.\n"
-            "- Tags like [ramp+draw] or [draw+removal] list every job a card does, and the server "
-            "counts the card toward EACH of those targets. Double-duty cards are worth more: "
-            "prefer them, list each in the group of its main job, and give the slots they save "
-            "to \"theme\" (3 double-duty cards = 3 fewer role picks, 3 more theme cards). Best of "
-            "all are role cards that also carry out the concept (draw that makes tokens, removal "
-            "on a theme creature).\n"
-            "- Interaction: cheap, instant-speed removal and counterspells where possible. Board "
-            "wipes: prefer [one-sided] ones; a creature or token deck should skip [symmetric] "
-            "wipes that would kill its own board (pick fewer wipes rather than those). Protection: cards that keep the commander and the board alive "
+            "list MOST IMPORTANT FIRST, by pool number (12, not \"#12\" or a name). A card goes in "
+            "one group only; \"theme\" holds the creatures, synergy pieces and payoffs that make "
+            "the deck what it is.\n"
+            "- Follow the concept strictly: theme picks come from the Theme section and "
+            "[on-theme] cards first, never from the commander's other popular archetypes (other "
+            "tribes, counters, tokens...) the concept didn't ask for. Prefer role cards that also "
+            "fit the concept (draw that makes tokens, removal on a theme creature).\n"
+            "- Tags like [ramp+draw] list every job a card does, and the card counts toward EACH "
+            "of those targets. Prefer such double-duty cards, list each under its main job, and "
+            "give the slots they save to \"theme\".\n"
+            "- Build the core from proven cards: [theme NN%] = share of EDHREC decks of this "
+            "commander built around this concept that run the card, [edh NN%] = share of all its "
+            "decks. Then use about 10-15 slots to explore [new], [gem] (on-theme, rarely played) "
+            "and [researched] (found on the web for this concept) cards that genuinely fit - judge "
+            "them by rules text - never at the cost of ramp, draw and interaction, and never "
+            "off-concept.\n"
+            "- Ramp: cheap (2 mana or less), fixing in 3+ colors, rocks that stay useful. Draw that "
+            "also advances the board beats plain draw. Interaction: cheap, instant-speed removal "
+            "and counterspells. Wipes: prefer [one-sided]; a creature or token deck skips "
+            "[symmetric] ones (pick fewer). Protection keeps the commander and board alive "
             "(Heroic Intervention, Lightning Greaves...).\n"
-            f"- Finishers: {_finisher_rule(bracket)} Every finisher must win THROUGH this "
-            "deck's plan, not just be a famous finisher. Check what it needs: tags like [needs a "
-            "wide board] (overruns such as Craterhoof Behemoth, Bolas's Citadel's sacrifice) want "
-            "about 25+ creatures or a token engine; [needs a sacrifice engine] (Zulaport "
-            "Cutthroat, Mirkwood Bats) wants a steady stream of creatures or tokens to "
-            "sacrifice AND sacrifice outlets (Viscera Seer, Ashnod's Altar) - the server drops it "
-            "otherwise; [needs heavy devotion] wants a deck mostly of that color. Skip one this "
-            "deck can't feed. Prefer payoffs of the theme itself ([on-theme], Theme section): "
-            "a card that wins through the commander's or the concept's engine beats a generic "
-            "bomb, and it may count as a finisher even if it is listed elsewhere. When the pool has "
-            "them, at least half the finishers should be such theme payoffs.\n"
-            "- win_conditions: one entry per card you picked that wins games - the finishers AND "
-            "theme payoffs that drain, burn or overrun (e.g. Narci, Fable Singer in a Saga deck) - "
-            "saying concretely how it ends the game in this deck: what its rules text (shown "
-            "after ::) does to the opponents - life loss, damage, extra combat, an alternate win - "
-            "and what in this deck powers it (the Sagas, tokens, counters or sacrifice outlets "
-            "you picked). The server counts that fuel in the final deck and leaves out a card "
-            "the deck can't power. No vague words (overwhelm, massive, unstoppable, relentless, "
-            "dominate); if you can't say how, pick another card.\n"
-            "- win_summary: one sentence naming the win conditions and how they take the "
-            "opponents out (e.g. \"Narci and Dathon drain each opponent as Sagas resolve, and "
-            "The Coming of Galactus finishes them\").\n"
-            "- explanation: the plan, engine, card flow and interaction. Leave the finishers "
-            "out of it - win_conditions explains them, and the server adds that section.\n"
-            "- Ramp: prefer cheap ramp (2 mana or less), ramp that fixes colors in 3+ color decks, "
-            "and rocks that stay useful late. Card draw that also advances the board beats plain "
-            "draw.\n"
-            "- Follow the user's concept strictly. Every \"theme\" pick must directly carry out "
-            "the concept - take them from the Theme section and [on-theme] cards first. Never "
-            "fill theme slots with the commander's other popular archetypes (other tribes, "
-            "counters, tokens...) that the concept didn't ask for. Where a role card (ramp, "
-            "draw, removal) that also fits the concept exists, prefer it over a generic one.\n"
-            "- Build the core from proven cards. [theme NN%] means NN% of EDHREC decks of this "
-            "commander built around this concept run the card; [edh NN%] means NN% of all of "
-            "this commander's decks run it. High-percentage cards that fit the concept are the "
-            "backbone of the deck - prefer them over generic staples.\n"
-            "- Then explore: the user wants to discover cards beyond the usual lists. Use about "
-            "10-15 slots for cards tagged [new] (recent releases), [gem] (on-theme, rarely "
-            "played) or [researched] (found by searching the web for this concept) that "
-            "genuinely fit - judge them by their rules text - but never at the cost of the "
-            "deck's core ramp, draw and interaction, and never an off-concept card just to "
-            "reach the count.\n"
-            "- Cards tagged [any number] (e.g. Hare Apparent, Relentless Rats) may be run in "
-            "multiples. When the concept is built around one, pick it as {\"card\": <pool "
-            "number>, \"count\": <copies>} in \"theme\" (typically 10-25 copies); the copies count "
-            "toward the nonland total, so shorten the theme list by the extra copies.\n"
-            "- Basic lands are added automatically - do not pick them - and the server balances "
-            "their colors.\n"
-            "- Only pick numbers from the pool. Every card in it is verified Commander-legal and "
-            "in the deck's colors.\n"
-            f"- {gc_rule}\n"
-            f"- Nonbasic lands: {_land_mix_rule(ci, targets['lands'], bracket)} Prefer lands that "
-            "enter untapped (shock, fetch, check, pain, fast, slow, pathway and verge lands, "
-            "Command Tower), weight colors by how many mana symbols the spells need, and add a "
-            "few utility lands that fit the plan.\n"
-            f"- Mana curve: keep the nonland picks' average mana value around 2.5-{curve_cap(bracket):.1f}"
+            f"- Finishers: {_finisher_rule(bracket)} Each must win THROUGH this deck's plan - "
+            "check its tag: [needs a wide board] (Craterhoof Behemoth) wants 25+ creatures or a "
+            "token engine, [needs a sacrifice engine] (Zulaport Cutthroat) wants fodder AND "
+            "sacrifice outlets, [needs heavy devotion] a deck mostly of that color; the server "
+            "drops one the deck can't power. Payoffs that win through the commander's or the "
+            "concept's engine ([on-theme], Theme section) beat generic bombs and count as "
+            "finishers even if listed elsewhere - when the pool has them, make at least half the "
+            "finishers such payoffs.\n"
+            "- win_conditions: every picked card that wins games (finishers and theme payoffs "
+            "that drain, burn or overrun) and how it ends the game HERE: what its rules text "
+            "(after ::) does to the opponents and what in this deck powers it (the Sagas, tokens, "
+            "counters or outlets you picked). No vague words (overwhelm, massive, unstoppable, "
+            "relentless, dominate); if you can't say how, pick another card. win_summary: e.g. "
+            "\"Narci and Dathon drain each opponent as Sagas resolve, and The Coming of Galactus "
+            "finishes them\".\n"
+            "- explanation: plan, engine, card flow and interaction - not the finishers (the "
+            "server adds the win conditions).\n"
+            "- [any number] cards (Hare Apparent, Relentless Rats): when the concept is built on "
+            "one, pick {\"card\": <pool number>, \"count\": <copies>} in \"theme\" (typically "
+            "10-25); the copies count toward the nonland total.\n"
+            f"- {gc_rule} Pick only pool numbers - every pool card is verified legal and in the "
+            "deck's colors.\n"
+            f"- Lands: the server adds and balances basics - don't pick them. Nonbasic: "
+            f"{_land_mix_rule(ci, targets['lands'], bracket)} Prefer lands that enter untapped "
+            "(shock, fetch, check, pain, fast, slow, pathway, verge, Command Tower), weighted by "
+            "the spells' mana symbols, plus a few utility lands for the plan.\n"
+            f"- Curve: nonland average mana value around 2.5-{curve_cap(bracket):.1f}"
             + (" - this bracket rewards a low curve and cheap interaction" if bracket >= 4 else "")
-            + ". The server adds lands for a higher curve, at the cost of theme slots.\n"
+            + "; the server adds lands for a higher curve, at the cost of theme slots.\n"
             + (
-                "- Stay within the HARD BUDGET above: add up the prices of your picks (basics cost "
-                "about $0.30 each) and leave a margin. Do not state a total in your notes - the "
-                "server reports the real one.\n"
+                "- Stay within the HARD BUDGET: add up your picks' prices (basics about $0.30) and "
+                "leave a margin. Don't state a total in notes - the server reports the real one.\n"
                 if budget is not None
                 else ""
             )
@@ -691,6 +658,7 @@ class LLMService:
         theme_candidates: str = "",
         budget: Optional[float] = None,
         current_total: Optional[float] = None,
+        add_budget: Optional[float] = None,
         avoid_queries: Optional[Iterable[str]] = None,
         locked_cards: Optional[Iterable[str]] = None,
         cut_cards: Optional[Iterable[str]] = None,
@@ -708,7 +676,8 @@ class LLMService:
         found that the request adds a subtheme or a new plan (keys ``change``,
         ``strategy``, ``swap_target``). ``swap_target`` is how many swaps the request
         needs (``revision_rules._swap_target``). ``feedback`` describes why a previous
-        attempt changed too little, for the one retry.
+        attempt changed too little, for the one retry. ``banned_list`` is not sent: every
+        addition is checked for Commander legality on Scryfall, and candidates are pre-checked.
         """
         if self._provider is None:
             return None
@@ -753,14 +722,16 @@ class LLMService:
         elif upgrade:
             direction_line = (
                 f"THIS IS AN UPGRADE TO BRACKET {bracket} (often a preconstructed deck). Make at "
-                f"least {swap_target} NONLAND swaps, as a real precon upgrade does: cut the "
+                f"least {swap_target} NONLAND swaps (aim for {swap_target + 4}), as a real precon "
+                "upgrade does: cut the "
                 "weakest cards - clunky 5+ mana cards with little impact, vanilla value "
                 "creatures, slow or tapped ramp, sorcery-speed or narrow removal, filler that "
                 "doesn't serve the plan - for efficient, proven upgrades: 1-2 mana ramp, card "
                 "draw engines, cheap instant-speed interaction, protection and stronger theme "
                 "payoffs and finishers. Keep the commander's core synergy pieces. Do NOT swap "
-                "lands: the server upgrades the mana base (tapped lands become shocks, fetches "
-                "and other untapped duals).\n"
+                "lands - land swaps don't count toward the "
+                f"{swap_target}, and the server upgrades the mana base itself (tapped lands "
+                "become shocks, fetches and other untapped duals).\n"
             )
         elif swap_target > 1:
             direction_line = (
@@ -769,12 +740,12 @@ class LLMService:
                 "to; two or three token changes are not enough.\n"
             )
         plan_rule = (
-            "- The change request changes the theme, so follow the UPDATED game plan; the old "
-            "plan and the original concept apply only where they don't conflict with it.\n"
+            "- The request changes the theme: follow the UPDATED game plan; the old plan and "
+            "concept apply only where they don't conflict with it.\n"
             if theme_change
-            else "- Keep the game plan itself unless the request clearly asks to change it (e.g. "
-            "\"switch to...\", \"make it a ... deck instead\", \"add a ... subtheme\") - but "
-            "cutting cards, even theme cards, is always allowed when the request asks for it.\n"
+            else "- Keep the game plan unless the request clearly changes it (\"switch to...\", "
+            "\"add a ... subtheme\"); cutting cards, even theme cards, is always allowed when "
+            "asked.\n"
         )
         gc_block = _gamechanger_block(gamechanger_limit, gamechangers, bracket)
         compact_previous_decklist = _compact_decklist_for_prompt(
@@ -799,11 +770,10 @@ class LLMService:
             "current list)"
         )
         candidates_block = (
-            "CARDS YOU MAY ADD - verified Commander-legal, in the deck's colors and NOT in the "
-            "deck, grouped by why they are here ([theme NN%] / [edh NN%] = share of EDHREC decks "
-            "running it; [new], [gem] and [researched] are fresh or overlooked picks). Prefer "
-            "these; you may add other real cards when none of them does what the request asks. "
-            "Never list them as \"removed\":\n"
+            "CARDS YOU MAY ADD - verified legal, in the deck's colors, not in the deck ([theme "
+            "NN%] / [edh NN%] = share of EDHREC decks running it; [new], [gem], [researched] = "
+            "fresh or overlooked picks). Prefer these; add other real cards only when none does "
+            "what the request asks:\n"
             f"{theme_candidates}\n\n"
             if theme_candidates
             else ""
@@ -836,51 +806,38 @@ class LLMService:
             f"{avoid_line}"
             f"{locked_line}"
             f"{cut_line}"
-            f"{budget_instructions(budget, current_total)}\n"
+            f"{budget_instructions(budget, current_total, add_budget=add_budget)}\n"
             f"{feedback_block}"
             "How to revise:\n"
-            "- The change request comes first. Do all of it, fully. If it asks to cut or replace "
-            "cards, cut them - even theme pieces or popular cards. If it asks for more of "
-            "something, add enough that the difference is noticeable (usually 3-8 swaps per ask).\n"
-            "- Requests about quality or cohesion (\"make it more cohesive\", \"this feels weak\", "
-            "\"tighten it up\", \"improve the deck\") mean: find the weakest, least on-plan cards - "
-            "off-theme goodstuff, cards that don't work with the commander or the plan, clunky or "
-            "outclassed cards - and replace them with cards that fit. That is usually 8-15 swaps.\n"
-            "- A current card's \"played\" value is the share of EDHREC decks of this commander "
-            "built around this theme (\"theme\") and of all its decks (\"edh\") that run it. A card "
-            "most of those decks run is a proven part of the plan, not generic filler - when "
-            "cutting generic or off-plan cards, cut low-share and unlisted cards first, unless "
-            "the request names the card.\n"
-            "- A current card's \"roles\" are the jobs it does (ramp, draw, removal, wipe, "
-            f"protection, finisher); a card with two roles counts for both. {role_summary}"
-            "Keep each role near its count unless the request asks to change it: when you cut a "
-            "card that does a job, add one that does the same job - ideally one that also fits "
-            "the plan (\"swap the generic ramp for on-theme cards\" means on-theme RAMP, not theme "
-            "cards that don't ramp). Prefer additions that do two jobs.\n"
-            "- Check what an addition does to YOUR deck: don't add a board wipe that destroys "
-            "your own key creatures (e.g. one that spares only tokens in a deck of nontoken "
-            "creatures). A finisher you add must win through this deck's plan: an overrun "
-            "(Craterhoof Behemoth) needs a wide board, a sacrifice payoff (Zulaport Cutthroat) "
-            "needs creatures or tokens to sacrifice; the swap's explanation says how it wins here.\n"
-            "- Use the game plan to decide WHAT to add where the request doesn't say: prefer cards "
-            "that do the requested job AND fit the plan. When the request doesn't say what to "
-            "cut, cut the least on-plan, weakest cards first.\n"
-            "- Never add cards for a theme neither the concept nor this request asked for (other "
-            "tribes, counters, tokens...) just because the commander is popular with it.\n"
-            "- Never add a card the deck already has (except more copies of a card that allows "
-            "any number), and never re-add a card from the NEVER ADD list.\n"
-            "- Every card in a substitution's \"removed\" list MUST be copied exactly from the "
-            "current decklist below - never remove a card the deck doesn't have. Each swap "
-            "removes as many cards as it adds, so the deck stays the same size. List EVERY "
-            "change as a swap - the server applies exactly your swaps and nothing else.\n"
-            "- Return at least one swap. Return none only if the deck already does everything "
-            "the request asks - then say why in \"notes\".\n"
+            "- Do everything the change request asks, fully. Cut what it says to cut, even theme "
+            "pieces or popular cards; for \"more X\", add enough to notice (usually 3-8 swaps per "
+            "ask).\n"
+            "- Quality requests (\"more cohesive\", \"feels weak\", \"improve the deck\") mean "
+            "replacing the weakest, least on-plan cards - off-theme goodstuff, cards that don't "
+            "work with the commander, clunky or outclassed cards: usually 8-15 swaps.\n"
+            "- \"played\" is the share of EDHREC decks of this commander that run a card (theme = "
+            "decks built around this theme, edh = all). High-share cards are proven, not filler: "
+            "cut low-share and unlisted cards first unless the request names the card.\n"
+            "- \"roles\" are the jobs a card does (ramp, draw, removal, wipe, protection, "
+            f"finisher); two roles count for both. {role_summary}"
+            "Keep each role near its count unless the request changes it: replace a card that "
+            "does a job with one doing the same job, ideally on-plan (\"swap the generic ramp for "
+            "on-theme cards\" means on-theme RAMP). Prefer additions that do two jobs.\n"
+            "- Check additions against this deck: no wipe that kills your own key creatures; a "
+            "finisher must win through this deck's plan (an overrun needs a wide board, a "
+            "sacrifice payoff needs fodder) - say how in the swap's explanation.\n"
+            "- Where the request doesn't say, the game plan decides: add cards that do the job "
+            "AND fit the plan, cut the least on-plan, weakest cards. Never add a theme neither the "
+            "concept nor the request asked for.\n"
+            "- Never add a card the deck already has (except extra copies of an any-number card) "
+            "or one on the NEVER ADD list. The server applies exactly your swaps, nothing else.\n"
+            "- Return at least one swap, unless the deck already does everything asked - then say "
+            "why in \"notes\".\n"
             f"{plan_rule}\n"
             f"{candidates_block}"
-            f"Here is a current list of banned cards. DO NOT include any of these cards at all:\n{json.dumps(list(banned_list or []))}\n\n"
             f"{gc_block}"
-            "CURRENT DECKLIST - the ONLY cards that can appear in \"removed\" lists (compact "
-            f"JSON):\n{json.dumps(compact_previous_decklist)}\n\n"
+            "CURRENT DECKLIST (count name (category; roles; played; price)) - the ONLY cards a "
+            f"swap may remove:\n{_decklist_lines(compact_previous_decklist)}\n\n"
             f"{_DECK_SCHEMA_INSTRUCTIONS}\n"
             "Also include in the JSON object:\n"
             '  "plan": {"changed": <true only if the change request explicitly changed the game '

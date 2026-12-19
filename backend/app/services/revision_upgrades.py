@@ -382,7 +382,7 @@ def mana_base_swaps(
 
 # Basics above deck_roles.MAX_BASICS become duals, this many at most per build or revision.
 MAX_BASIC_CONVERSIONS = 25
-MIN_BASICS_PER_COLOR = 2
+MIN_BASICS_PER_COLOR = 1
 _BASIC_COLOR = {"Plains": "W", "Island": "U", "Swamp": "B", "Mountain": "R", "Forest": "G"}
 # Ramp and fetches that need basics in the library (Cultivate, Farseek, Fabled Passage).
 _BASIC_SEARCH_RE = re.compile(

@@ -308,6 +308,10 @@ def _allocate_basics(demand: dict[str, float], existing: dict[str, float], total
     return counts
 
 
+# A tiny weight for identity colors without pips: one basic, never more.
+_MIN_COLOR_DEMAND = 1e-6
+
+
 def _balance_basic_lands(
     deck: list[MagicCard],
     command_zone: list[dict[str, Any]],
@@ -330,9 +334,15 @@ def _balance_basic_lands(
         return []
 
     existing = _colored_sources(deck, identity)
+    # Every identity color keeps at least one basic (when there are enough), even
+    # one with no mana symbols in the deck, so fetch effects always find each type.
+    demand = dict(pips)
+    for color in _BASIC_BY_COLOR:
+        if color in identity and color not in demand:
+            demand[color] = _MIN_COLOR_DEMAND
     targets = {
         _BASIC_BY_COLOR[color]: n
-        for color, n in _allocate_basics(pips, existing, total_basics).items()
+        for color, n in _allocate_basics(demand, existing, total_basics).items()
     }
     before = {name: card.count for name, card in basics.items() if card.count}
     if before == {name: n for name, n in targets.items() if n}:

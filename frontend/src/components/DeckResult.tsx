@@ -4,6 +4,7 @@ import MagicCardItem from './MagicCard';
 import DeckStats from './DeckStats';
 import DeckDiff from './DeckDiff';
 import TurnstileWidget from './TurnstileWidget';
+import BudgetField, { parseBudget } from './BudgetField';
 
 // Display groups, in on-screen order. A card with several types goes in the first
 // matching group by TYPE_PRIORITY (e.g. an artifact creature is a Creature).
@@ -66,13 +67,17 @@ export function buildDeckText(deck: DeckResponse): string {
 
 export interface DeckResultProps {
   deck: DeckResponse;
-  onRevamp: (changeRequest: string, turnstileToken?: string) => Promise<boolean>;
+  /** ``upgradeBudget`` caps what this revision's added cards cost (USD); omitted when blank. */
+  onRevamp: (changeRequest: string, turnstileToken?: string, upgradeBudget?: number) => Promise<boolean>;
   onRevertSubstitution: (substitution: DeckSubstitution) => void;
   revamping?: boolean;
   /** A change request typed before a refresh, restored into the box. */
   initialChangeRequest?: string;
   /** Called as the change request is typed, so App can save it across a refresh. */
   onChangeRequestDraft?: (text: string) => void;
+  /** The upgrade budget typed before a refresh, and its draft callback. */
+  initialRevampBudget?: string;
+  onRevampBudgetDraft?: (text: string) => void;
 }
 
 export default function DeckResult({
@@ -82,13 +87,21 @@ export default function DeckResult({
   revamping,
   initialChangeRequest = '',
   onChangeRequestDraft,
+  initialRevampBudget = '',
+  onRevampBudgetDraft,
 }: DeckResultProps): React.ReactElement {
   /** Render the current deck, explanation, and revamp controls. */
   const [changeRequest, setChangeRequestState] = useState<string>(initialChangeRequest);
+  const [revampBudget, setRevampBudgetState] = useState<string>(initialRevampBudget);
 
   function setChangeRequest(text: string): void {
     setChangeRequestState(text);
     onChangeRequestDraft?.(text);
+  }
+
+  function setRevampBudget(text: string): void {
+    setRevampBudgetState(text);
+    onRevampBudgetDraft?.(text);
   }
   const [copied, setCopied] = useState<boolean>(false);
   const [turnstileToken, setTurnstileToken] = useState<string>('');
@@ -113,13 +126,17 @@ export default function DeckResult({
     /** Submit the inline revamp request and clear the text field only after success. */
     event.preventDefault();
     if (!changeRequest.trim()) return;
-    // Only pass a second argument when a token actually exists, so callers/tests that
-    // assert on onRevamp's call args aren't affected when Turnstile isn't configured.
-    const succeeded = turnstileToken
-      ? await onRevamp(changeRequest.trim(), turnstileToken)
-      : await onRevamp(changeRequest.trim());
+    // Only pass the optional arguments that are set, so callers/tests that assert on
+    // onRevamp's call args aren't affected when Turnstile or the budget isn't used.
+    const upgradeBudget = parseBudget(revampBudget);
+    const succeeded = upgradeBudget !== undefined
+      ? await onRevamp(changeRequest.trim(), turnstileToken || undefined, upgradeBudget)
+      : turnstileToken
+        ? await onRevamp(changeRequest.trim(), turnstileToken)
+        : await onRevamp(changeRequest.trim());
     if (succeeded) {
       setChangeRequest('');
+      setRevampBudget('');
     }
   }
 
@@ -128,34 +145,43 @@ export default function DeckResult({
   return (
     <section className="deck-result">
       <header className="deck-result__header">
+        <div className="commander-showcase">
+          <div className="commander-image">
+            <MagicCardItem
+              card={deck.commander as MagicCard}
+              disableHover={true}
+            />
+          </div>
+          {deck.secondary_commander && (
+            <div className="commander-image commander-image--secondary">
+              <MagicCardItem
+                card={deck.secondary_commander as MagicCard}
+                disableHover={true}
+              />
+            </div>
+          )}
+        </div>
         <div className="commander-header">
+          <p className="eyebrow">Commander deck</p>
           <h2>
             {deck.secondary_commander ? `${deck.commander.name} + ${deck.secondary_commander.name}` : deck.commander.name}{' '}
             <span className="badge">v{deck.version}</span>
           </h2>
-
-          <p className="muted">
-            Bracket {deck.bracket} - {deck.bracket_description}
+          <p className="deck-meta">
+            <span className="chip">Bracket {deck.bracket}</span> {deck.bracket_description}
           </p>
           <p className="muted">
-            {totalCards} cards total - source: {deck.source}
+            {totalCards} cards total · source: {deck.source}
           </p>
-
-          <div className="commander-showcase">
-            <div className="commander-image">
-              <MagicCardItem
-                card={deck.commander as MagicCard}
-                disableHover={true}
-              />
-            </div>
-            {deck.secondary_commander && (
-              <div className="commander-image commander-image--secondary">
-                <MagicCardItem
-                  card={deck.secondary_commander as MagicCard}
-                  disableHover={true}
-                />
-              </div>
-            )}
+          {deck.plan?.strategy && (
+            <p className="deck-plan">
+              <strong>Game plan:</strong> {deck.plan.strategy}
+            </p>
+          )}
+          <div className="deck-actions">
+            <button type="button" className="primary" onClick={handleCopy}>
+              {copied ? 'Copied!' : 'Copy decklist'}
+            </button>
           </div>
         </div>
       </header>
@@ -188,11 +214,6 @@ export default function DeckResult({
         </div>
 
         <aside className="deck-explanation">
-          {deck.plan?.strategy && (
-            <p className="deck-plan">
-              <strong>Game plan:</strong> {deck.plan.strategy}
-            </p>
-          )}
           {deck.plan?.budget != null && (
             <p className="deck-plan">
               <strong>Budget:</strong> ${deck.plan.budget.toFixed(2)} cap on the 99 (kept on every revision)
@@ -205,7 +226,20 @@ export default function DeckResult({
 
           <h3>Revamp this deck</h3>
           <form onSubmit={handleRevampSubmit}>
+            <BudgetField
+              id="revamp-budget"
+              value={revampBudget}
+              onChange={setRevampBudget}
+              label="Upgrade budget"
+              hint="Caps what the cards added cost, lands included. Cards taken out don't add to it."
+              placeholder={
+                deck.plan?.budget != null
+                  ? `Blank: keep the deck's $${deck.plan.budget.toFixed(2)} cap`
+                  : 'Blank: a budget in your request, or no limit'
+              }
+            />
             <textarea
+              aria-label="Change request"
               className="revamp-request"
               rows={5}
               value={changeRequest}
@@ -219,13 +253,11 @@ export default function DeckResult({
               }}
               placeholder="e.g. 'Swap out the infinite combos, add more board wipes, lower the curve.' (Ctrl+Enter to submit)"
             />
-            <button type="submit" className="secondary" disabled={revamping || !changeRequest.trim()}>
+            <TurnstileWidget onTokenChange={setTurnstileToken} />
+            <button type="submit" className="primary" disabled={revamping || !changeRequest.trim()}>
+              {revamping && <span className="spinner" aria-hidden="true" />}
               {revamping ? 'Revamping…' : `Generate v${deck.version + 1}`}
             </button>
-            <button type="button" className="primary" onClick={handleCopy}>
-              {copied ? 'Copied!' : 'Copy decklist'}
-            </button>
-            <TurnstileWidget onTokenChange={setTurnstileToken} />
           </form>
         </aside>
       </div>

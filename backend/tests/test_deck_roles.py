@@ -267,7 +267,7 @@ def test_revamp_prompt_keeps_roles_when_cutting(monkeypatch):
         ),
     )
     assert "Current counts: ramp 9." in prompt and "on-theme RAMP" in prompt
-    assert '"roles": "ramp"' in prompt
+    assert "roles: ramp" in prompt  # the decklist is sent as one line per card
 
 
 def test_json_with_bare_pool_numbers_is_repaired():
@@ -521,4 +521,4 @@ def test_prompts_ask_for_finishers_that_fit_the_plan(monkeypatch):
             previous_decklist=[{"name": "Sol Ring", "count": 1}], change_request="add finishers",
         ),
     )
-    assert "A finisher you add must win through this deck's plan" in revamp
+    assert "a finisher must win through this deck's plan" in revamp

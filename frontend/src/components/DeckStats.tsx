@@ -21,12 +21,27 @@ const MANA_COLORS: Record<string, string> = {
   C: '#9aa6b2',
 };
 
+function cardPrice(card: { price?: string; count?: number }): number {
+  const price = Number.parseFloat(card.price ?? '0');
+  return (Number.isFinite(price) ? price : 0) * (card.count || 1);
+}
+
 function getTotalPrice(deck: DeckResponse): number {
-  /** Sum hydrated card prices to produce a rough deck cost estimate. */
-  return deck.decklist.reduce((sum, card) => {
-    const price = Number.parseFloat(card.price ?? '0');
-    return sum + (price * (card.count || 1));
-  }, 0);
+  /** Sum hydrated card prices of the 99 to produce a rough deck cost estimate. */
+  return deck.decklist.reduce((sum, card) => sum + cardPrice(card), 0);
+}
+
+function getCommandZonePrice(deck: DeckResponse): number {
+  /** Price of the commander(s), one copy each. */
+  return [deck.commander, deck.secondary_commander]
+    .filter((card): card is NonNullable<typeof card> => Boolean(card))
+    .reduce((sum, card) => sum + cardPrice({ price: card.price, count: 1 }), 0);
+}
+
+function getLandCount(deck: DeckResponse): number {
+  return deck.decklist
+    .filter((card) => (card.type_line || card.card_faces?.[0]?.type_line || '').split('//')[0].includes('Land'))
+    .reduce((sum, card) => sum + (card.count || 1), 0);
 }
 
 function parseApproximateManaValue(manaCost?: string): number {
@@ -152,6 +167,8 @@ function renderPie(
 export default function DeckStats({ deck }: DeckStatsProps): React.ReactElement {
   /** Render styled deck statistics including pie charts for mana cost and production. */
   const totalPrice = useMemo(() => getTotalPrice(deck), [deck]);
+  const commandZonePrice = useMemo(() => getCommandZonePrice(deck), [deck]);
+  const landCount = useMemo(() => getLandCount(deck), [deck]);
   const { manaCost, manaProduction, averageManaValue } = useMemo(() => getDeckStats(deck), [deck]);
   const [showColorless, setShowColorless] = useState<ColorlessVisibilityState>({
     cost: false,
@@ -181,12 +198,19 @@ export default function DeckStats({ deck }: DeckStatsProps): React.ReactElement 
       <h3>Deck statistics</h3>
       <div className="deck-stats__summary">
         <div className="deck-stats__summary-card">
-          <span className="deck-stats__summary-label">Total price</span>
-          <strong>${totalPrice.toFixed(2)}</strong>
+          <span className="deck-stats__summary-label">Deck price</span>
+          <strong>${(totalPrice + commandZonePrice).toFixed(2)}</strong>
+          <span className="deck-stats__summary-sub">${totalPrice.toFixed(2)} for the 99</span>
         </div>
         <div className="deck-stats__summary-card">
-          <span className="deck-stats__summary-label">Approx. average mana value</span>
+          <span className="deck-stats__summary-label">Average mana value</span>
           <strong>{averageManaValue.toFixed(2)}</strong>
+          <span className="deck-stats__summary-sub">nonland cards, approx.</span>
+        </div>
+        <div className="deck-stats__summary-card">
+          <span className="deck-stats__summary-label">Lands</span>
+          <strong>{landCount}</strong>
+          <span className="deck-stats__summary-sub">of the 99</span>
         </div>
       </div>
       <div className="deck-stats__charts">
@@ -226,11 +250,14 @@ export default function DeckStats({ deck }: DeckStatsProps): React.ReactElement 
         </div>
       </div>
       {deck.notes?.length > 0 && (
-        <ul className="notes">
-          {deck.notes.map((note, idx) => (
-            <li key={idx}>{note}</li>
-          ))}
-        </ul>
+        <details className="notes" open>
+          <summary>Build notes ({deck.notes.length})</summary>
+          <ul>
+            {deck.notes.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
+        </details>
       )}
     </section>
   );

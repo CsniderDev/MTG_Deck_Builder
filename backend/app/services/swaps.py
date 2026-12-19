@@ -11,8 +11,8 @@ from collections import Counter
 from typing import Any, Iterable, Optional
 
 from ..models.schemas import DeckSubstitution, MagicCard
-from .budget import cheaper_alternative, deck_total, price_of
-from .card_pool import _to_deck_card, BASIC_NAMES as _BASIC_NAMES, oracle_text, price_text
+from .budget import BASIC_PRICE_ESTIMATE, cheaper_alternative, deck_total, price_of
+from .card_pool import _to_deck_card, BASIC_NAMES as _BASIC_NAMES, is_land, oracle_text, price_text
 from .land_base import _land_count, _MIN_LANDS
 from .decklist import _card_counts, _to_card
 
@@ -522,6 +522,119 @@ def _revert_costly_swaps(
         notes.append(
             f"Budget: undid {len(reverted)} swap(s) that would have pushed the deck over "
             f"${budget:.2f}: {'; '.join(reverted)}."
+        )
+    return decklist, kept, stand_ins
+
+
+def added_cards(previous_payload: Iterable[Any], final_deck: list[MagicCard]) -> list[tuple[MagicCard, int]]:
+    """Cards the final deck has more copies of than the previous one, with how many more."""
+    previous = _card_counts(previous_payload)
+    out: list[tuple[MagicCard, int]] = []
+    for card in final_deck:
+        extra = max(1, card.count or 1) - previous.get(card.name.strip().lower(), 0)
+        if extra > 0:
+            out.append((card, extra))
+    return out
+
+
+def _unit_price(card: MagicCard) -> float:
+    price = price_of(card)
+    if price is None and card.name in _BASIC_NAMES:
+        price = BASIC_PRICE_ESTIMATE
+    return price or 0.0
+
+
+def added_cost(previous_payload: Iterable[Any], final_deck: list[MagicCard]) -> float:
+    """What the cards a revision added cost (lands included; cuts free up nothing)."""
+    return round(sum(_unit_price(card) * extra for card, extra in added_cards(previous_payload, final_deck)), 2)
+
+
+def _enforce_add_budget(
+    decklist: list[MagicCard],
+    substitutions: list[DeckSubstitution],
+    previous_payload: list[dict[str, Any]],
+    card_data: dict[str, dict[str, Any]],
+    add_budget: float,
+    notes: list[str],
+    candidates: Iterable[Any] = (),
+    excluded: Iterable[str] = (),
+    keep_swaps: Iterable[DeckSubstitution] = (),
+) -> tuple[list[MagicCard], list[DeckSubstitution], list[MagicCard]]:
+    """Keep what a revision ADDS within the upgrade budget.
+
+    The priciest added card goes first: it becomes a cheaper card doing the same job,
+    or, when there is none, its swap is undone (the removed card comes back, which costs
+    nothing). A land's swap is always undone - a cheaper "same job" land is usually a
+    tapped or one-color land, worse than the land it replaced. Swaps in ``keep_swaps`` (cuts the user asked for) are only made cheaper,
+    never undone. Returns the deck, the swaps, and stand-ins to hydrate.
+    """
+    candidates = list(candidates)
+    blocked_extra = {name.strip().lower() for name in excluded} | {
+        card.name.strip().lower() for sub in substitutions for card in sub.removed
+    }
+    keep_ids = {id(sub) for sub in keep_swaps}
+    kept = list(substitutions)
+    stand_ins: list[MagicCard] = []
+    cheapened: list[str] = []
+    reverted: list[str] = []
+    skipped: set[str] = set()
+    for _ in range(100):
+        over = added_cost(previous_payload, decklist) - add_budget
+        if over <= 0:
+            break
+        additions = sorted(
+            (
+                card for card, _extra in added_cards(previous_payload, decklist)
+                if card.name not in _BASIC_NAMES and card.name.lower() not in skipped and _unit_price(card) > 0
+            ),
+            key=_unit_price,
+            reverse=True,
+        )
+        if not additions:
+            break
+        card = additions[0]
+        price = _unit_price(card)
+        owner = next(
+            (sub for sub in kept if any(c.name.lower() == card.name.lower() for c in sub.added)), None
+        )
+        blocked = {c.name.lower() for c in decklist} | blocked_extra
+        alt = None if is_land(card) else cheaper_alternative(card, candidates, blocked, target_price=max(0.0, price - over))
+        if alt is not None:
+            stand_in = _to_deck_card(alt)
+            stand_in.category = card.category or stand_in.category
+            if (card.count or 1) > 1:
+                card.count -= 1
+                decklist.append(stand_in)
+            else:
+                decklist[decklist.index(card)] = stand_in
+            if owner is not None:
+                owner.added = [stand_in if c.name.lower() == card.name.lower() else c for c in owner.added]
+                owner.explanation = (
+                    f"{owner.explanation} (Upgrade budget: {card.name} at ${price:.2f} didn't fit, so "
+                    f"this uses {alt.name} at ${price_of(alt) or 0:.2f} for the same job.)"
+                ).strip()
+            stand_ins.append(stand_in)
+            blocked_extra.add(card.name.lower())
+            cheapened.append(f"{card.name} (${price:.2f}) -> {alt.name} (${price_of(alt) or 0:.2f})")
+            continue
+        if owner is None or id(owner) in keep_ids:
+            skipped.add(card.name.lower())
+            continue
+        _undo_swap(decklist, owner, card_data)
+        kept.remove(owner)
+        reverted.append(
+            f"{', '.join(c.name for c in owner.removed) or '(nothing)'} -> "
+            f"{', '.join(c.name for c in owner.added)} (${price:.2f})"
+        )
+    if cheapened:
+        notes.append(
+            f"Upgrade budget: used cheaper cards that do the same job in {len(cheapened)} swap(s): "
+            f"{'; '.join(cheapened)}."
+        )
+    if reverted:
+        notes.append(
+            f"Upgrade budget: undid {len(reverted)} swap(s) that didn't fit the ${add_budget:.2f} "
+            f"for new cards: {'; '.join(reverted)}."
         )
     return decklist, kept, stand_ins
 

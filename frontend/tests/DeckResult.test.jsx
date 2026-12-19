@@ -114,6 +114,25 @@ describe('DeckResult', () => {
     expect(textarea).toHaveValue('');
   });
 
+  it('passes the upgrade budget with the change request', async () => {
+    const onRevamp = vi.fn().mockResolvedValue(true);
+    const user = userEvent.setup();
+    render(<DeckResult deck={makeDeck()} onRevamp={onRevamp} onRevertSubstitution={() => {}} revamping={false} />);
+
+    await user.type(screen.getByLabelText(/upgrade budget/i), '200');
+    await user.type(screen.getByPlaceholderText(/swap out the infinite combos/i), 'upgrade this precon');
+    await user.click(screen.getByRole('button', { name: /generate v2/i }));
+
+    expect(onRevamp).toHaveBeenCalledWith('upgrade this precon', undefined, 200);
+    expect(screen.getByLabelText(/upgrade budget/i)).toHaveValue('');
+  });
+
+  it("says a blank upgrade budget keeps the deck's own cap", () => {
+    const deck = makeDeck({ plan: { strategy: 'Go wide.', theme_queries: [], budget: 150 } });
+    render(<DeckResult deck={deck} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
+    expect(screen.getByLabelText(/upgrade budget/i)).toHaveAttribute('placeholder', "Blank: keep the deck's $150.00 cap");
+  });
+
   it('keeps the change request in the field when onRevamp fails', async () => {
     const onRevamp = vi.fn().mockResolvedValue(false);
     const user = userEvent.setup();

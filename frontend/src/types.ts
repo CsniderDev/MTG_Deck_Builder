@@ -56,6 +56,12 @@ export interface DeckFormValues {
   secondary_commander?: string;
   bracket: BracketLevel;
   prompt: string;
+  /**
+   * The budget box (USD). For a build it covers the whole deck, commanders included;
+   * for an imported deck's revision it caps what the added cards cost. Empty means the
+   * budget written in the prompt (if any) applies.
+   */
+  budget?: number;
   turnstile_token?: string;
 }
 
@@ -69,7 +75,9 @@ export interface BuildDeckPayload extends DeckFormValues {
   banned_list: string[];
 }
 
-export interface RevampDeckPayload extends BuildDeckPayload {
+export interface RevampDeckPayload extends Omit<BuildDeckPayload, 'budget'> {
+  /** What this revision's added cards may cost in total (USD); cuts free up nothing. */
+  upgrade_budget?: number;
   previous_version: number;
   previous_decklist: MagicCard[];
   change_request: string;

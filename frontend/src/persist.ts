@@ -18,6 +18,8 @@ export interface SavedState {
   deck: DeckResponse | null;
   previousLibrary: MagicCard[] | null;
   changeRequest: string;
+  /** The upgrade budget typed for the next revision. */
+  revampBudget: string;
 }
 
 export const STORAGE_KEY = 'mtg_deck_forge_state_v1';
@@ -30,6 +32,7 @@ export const EMPTY_STATE: SavedState = {
   deck: null,
   previousLibrary: null,
   changeRequest: '',
+  revampBudget: '',
 };
 
 function withoutToken<T extends { turnstile_token?: string } | null>(values: T): T {
@@ -55,6 +58,7 @@ export function loadSavedState(): SavedState {
       deck,
       previousLibrary: deck && Array.isArray(parsed.previousLibrary) ? parsed.previousLibrary : null,
       changeRequest: typeof parsed.changeRequest === 'string' ? parsed.changeRequest : '',
+      revampBudget: typeof parsed.revampBudget === 'string' ? parsed.revampBudget : '',
     };
   } catch {
     return EMPTY_STATE;

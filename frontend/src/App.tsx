@@ -197,6 +197,7 @@ export default function App(): React.ReactElement {
     existing: saved.existingForm,
   });
   const changeRequestDraft = useRef<string>(saved.changeRequest);
+  const revampBudgetDraft = useRef<string>(saved.revampBudget);
   // The build/revision request in flight; aborted when the page is closed or reloaded.
   const inFlight = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -236,6 +237,7 @@ export default function App(): React.ReactElement {
       deck: current.newDeck,
       previousLibrary: current.previousLibraryForCurrentDeck,
       changeRequest: changeRequestDraft.current,
+      revampBudget: revampBudgetDraft.current,
     });
   }
 
@@ -266,6 +268,11 @@ export default function App(): React.ReactElement {
 
   function handleChangeRequestDraft(text: string): void {
     changeRequestDraft.current = text;
+    persist();
+  }
+
+  function handleRevampBudgetDraft(text: string): void {
+    revampBudgetDraft.current = text;
     persist();
   }
 
@@ -322,6 +329,8 @@ export default function App(): React.ReactElement {
         prompt: values.prompt,
         ...rulesLists,
         turnstile_token: values.turnstile_token,
+        // The budget box on an imported deck caps what the revision adds.
+        upgrade_budget: values.budget,
         previous_version: 0,
         previous_decklist: previousDecklist,
         change_request: values.prompt,
@@ -348,7 +357,11 @@ export default function App(): React.ReactElement {
     await handleBuild(values);
   }
 
-  async function handleRevamp(changeRequest: string, turnstileToken?: string): Promise<boolean> {
+  async function handleRevamp(
+    changeRequest: string,
+    turnstileToken?: string,
+    upgradeBudget?: number,
+  ): Promise<boolean> {
     /** Revamp the currently displayed deck into the next numbered version. */
     if (!newDeck || !session) return false;
     setRevamping(true);
@@ -367,6 +380,7 @@ export default function App(): React.ReactElement {
         previous_version: newDeck.version,
         previous_decklist: toCompactDecklistPayload(newDeck.decklist),
         change_request: changeRequest,
+        upgrade_budget: upgradeBudget,
         plan: newDeck.plan ?? undefined,
       };
       const result = await revampDeck(basePayload, { signal: controller.signal });
@@ -395,11 +409,21 @@ export default function App(): React.ReactElement {
   return (
     <div className="app">
       <header className="app__header">
-        <h1>MTG Commander Deck Forge</h1>
-        <p className="muted">
-          Powered by Scryfall and EDHREC
-          {health?.llm_enabled ? `, with ${health.llm_provider || 'LLM'} guidance` : ''}.
-        </p>
+        <div className="brand">
+          <span className="brand__mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+              <path d="M12 2 21 7v10l-9 5-9-5V7z" />
+              <path d="M12 2v20M3 7l9 5 9-5" />
+            </svg>
+          </span>
+          <div>
+            <h1>MTG Commander Deck Forge</h1>
+            <p className="muted">
+              Commander decks built from Scryfall and EDHREC data
+              {health?.llm_enabled ? `, with ${health.llm_provider || 'LLM'} guidance` : ''}.
+            </p>
+          </div>
+        </div>
         {health?.access_code_required && <AccessCodeField />}
         {health && !health.llm_enabled && (
           <p className="warning">
@@ -446,9 +470,14 @@ export default function App(): React.ReactElement {
             revamping={revamping}
             initialChangeRequest={changeRequestDraft.current}
             onChangeRequestDraft={handleChangeRequestDraft}
+            initialRevampBudget={revampBudgetDraft.current}
+            onRevampBudgetDraft={handleRevampBudgetDraft}
           />
         )}
       </main>
+      <footer className="app__footer">
+        Card data and prices from Scryfall · Play data from EDHREC · Not affiliated with Wizards of the Coast.
+      </footer>
     </div>
   );
 }
