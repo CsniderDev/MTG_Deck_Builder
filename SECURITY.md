@@ -1,125 +1,127 @@
 # Security & cost-abuse protections
 
-This document covers what's already built into the app versus what you still need to
-configure manually before/after deploying publicly.
+Only two endpoints spend LLM tokens: `POST /api/decks/build` and `POST /api/decks/revamp`.
+Everything below exists to make sure those run only for real deck requests from the
+site, and that even a request that gets through can only spend a bounded amount.
 
-## What's implemented in code
+**Be clear about one limit:** no server can prove a request came from its own web page.
+Anything the browser sends (headers, cookies, tokens the page fetched) a script can send
+too. What ties a request to a real visit is **Cloudflare Turnstile**: each build needs a
+fresh, single-use token that Cloudflare only issues after its challenge runs on your
+site's hostname. The caps then limit what any request that gets through can spend, and the
+provider-side spending limit (step 2 of the setup) is the hard ceiling on your card.
 
-### Rate limiting (`backend/app/main.py`)
+## The checks, in order (`backend/app/guards.py`, `backend/app/main.py`)
 
-- Every route gets a default limit of **60 requests/minute per IP** (`slowapi`
-  `default_limits`).
-- `/api/decks/build` and `/api/decks/revamp` (the only routes that can trigger an LLM
-  call) additionally get **5 requests/minute** and **`DAILY_IP_LIMIT`/day** (default
-  **50/day**) per IP.
-- Exceeding a limit returns `429` with `{"detail": "Rate limit exceeded (...)"}`, matching
-  the rest of the API's error shape.
-- The rate-limit identity is the caller's IP (`request.client.host`) unless
-  `TRUST_X_FORWARDED_FOR=true`, in which case the first `X-Forwarded-For` entry is used
-  instead. **Only enable that when you're actually deployed behind a proxy/CDN that
-  overwrites the header itself** (see the Cloudflare/nginx step below) — otherwise any
-  client can spoof the header and dodge the per-IP limits entirely.
+| # | Check | Stops | Kind |
+|---|-------|-------|------|
+| 1 | Body size (`MAX_BODY_BYTES`, 1 MB) | huge payloads | hard limit |
+| 2 | Per-IP rate limits: 60/min on every route, 5/min and `DAILY_IP_LIMIT`/day (50) on build/revamp | one client hammering the API | as good as the client IP (see below) |
+| 3 | Origin check: `Origin` must be one of `FRONTEND_ORIGIN` (always on in production) | other websites using visitors' browsers; careless scripts | best effort (scripts can forge `Origin`) |
+| 4 | Access code (optional, `ACCESS_CODE`) | anyone without the code | hard limit for a private site |
+| 5 | Turnstile: token must be valid, unused, issued on your site's hostname, for this action (`build`/`revamp`) | bots and scripts | strong: every request costs a solved challenge |
+| 6 | Build slots: 1 running build per client, `MAX_CONCURRENT_BUILDS` (3) overall; extra requests get 429/503 at once | bursts, parallel floods | hard limit |
+| 7 | Per-request LLM call cap (`LLM_MAX_CALLS_PER_REQUEST`, 8; a build makes ~5) | a bug or crafted request looping LLM calls | hard limit |
+| 8 | Daily LLM call budget (`LLM_DAILY_CALL_LIMIT`, 300) and estimated token budget (`LLM_DAILY_TOKEN_LIMIT`, 2M; ~4 characters per token) shared by everyone | total daily spend | hard limit, per server process |
+| 9 | Reply length cap (`LLM_MAX_OUTPUT_TOKENS`, 8192) | runaway outputs | hard limit |
+| 10 | Circuit breaker: 3 failures in a row pause LLM calls for 60s | hammering a failing provider | hard limit |
+| 11 | Response cache: identical requests within 120s are answered from memory | double-clicks, naive replay scripts | free |
 
-### Daily LLM call budget (`backend/app/services/llm.py`)
+Checks 1-5 run before any work, so a rejected request costs nothing. When a budget is
+used up, builds without a concept fall back to the heuristic builder and concept builds
+get a clear error; nothing spends past the limit.
 
-- `LLM_DAILY_CALL_LIMIT` (default **300**) caps real LLM API calls (Gemini or OpenAI,
-  whichever `LLM_PROVIDER` selects) per UTC day,
-  shared across all users, independent of per-IP rate limiting. Once hit, `LLMService`
-  returns `None` and every build/revamp request falls back to the heuristic path instead
-  of failing outright.
-- Current usage is exposed on `GET /api/health` as `llm_calls_today` /
-  `llm_daily_call_limit` so you can check it without digging through logs.
-- If `ALERT_WEBHOOK_URL` is set (any endpoint that accepts `{"text": "..."}`, e.g. a Slack
-  incoming webhook), a notification fires the first time usage crosses 80% and 100% of
-  the daily budget.
+Prompt inputs are capped too (concept/change request 4000 characters, decklist 300 cards,
+lists 500 entries), so one request can't inflate a prompt. A closed tab cancels its build
+and the LLM calls in it.
 
-### Circuit breaker (`backend/app/services/llm.py`)
+### Production mode (`APP_ENV=production`)
 
-- After `LLM_CIRCUIT_FAILURE_THRESHOLD` (default **3**) consecutive LLM failures,
-  calls are skipped entirely (falling back to heuristic builds) for
-  `LLM_CIRCUIT_COOLDOWN_SECONDS` (default **60s**) instead of continuing to hit a
-  failing/unavailable LLM endpoint.
+- The server **refuses to start** without `TURNSTILE_SECRET_KEY`, unless
+  `ALLOW_WITHOUT_TURNSTILE=true` together with an `ACCESS_CODE` (for a private,
+  friends-only site), or when `FRONTEND_ORIGIN` is empty or contains localhost.
+- The Origin check is always on.
+- `/docs`, `/redoc` and `/openapi.json` are switched off.
 
-### Response caching (`backend/app/services/deck_builder.py`)
+`render.yaml` sets `APP_ENV=production`.
 
-- Identical build/revamp requests (same commander, bracket, prompt, decklist, etc.) are
-  served from an in-memory cache for `RESPONSE_CACHE_TTL_SECONDS` (default **120s**)
-  instead of re-hitting the LLM/Scryfall/EDHREC. This mainly protects against accidental
-  duplicate submissions (double-clicks, retries) and naive repeat-request scripts.
+### The client IP behind a proxy
 
-### Access code (optional, recommended for a friends-only deployment)
+Per-IP limits and the one-build-per-client slot need the visitor's real IP. Behind
+Render's proxy, `request.client.host` is the proxy, so **every visitor looks like the same
+client** until you configure this. That fails safe (the limits apply to everyone together)
+but it means one heavy user can lock everyone out.
 
-- Set `ACCESS_CODE` on the backend and share it with the people allowed to use the
-  site. Build/revamp requests without it (in the `X-Access-Code` header) get a 401; the
-  comparison is constant-time. The site shows an "Access code" field when the backend
-  requires one and remembers it in the browser. Leave it empty to disable.
-- This matters behind Render's proxy, where per-IP rate limits see every visitor as the
-  same client - the code is what stops strangers from spending your LLM quota.
+- `X-Forwarded-For`: proxies append to it, and the left end is whatever the client sent,
+  so it can be forged. With `TRUST_X_FORWARDED_FOR=true` the app reads the entry
+  `TRUSTED_PROXY_HOPS` (default 1) places from the **right**.
+- `CLIENT_IP_HEADER`: a single-value header that a proxy you control overwrites, e.g.
+  `CF-Connecting-IP` when your own Cloudflare zone sits in front of the API.
 
-### Pinned dependencies
+To find the right setting, deploy and build a deck from the site. Each build logs
+`Starting build for <ip> (... x-forwarded-for='...')`. Compare that header with your
+real IP (search "what is my IP"), then pick the hop count from the right that lands on
+it. A forged entry added by the client always sits to the left. Reports from Render users say Render appends to
+the header without clearing it, but Render doesn't document this, so check it yourself.
 
-- `backend/requirements-lock.txt` pins every backend package to an exact, hash-checked
-  version for Python 3.12 on Linux, and Render installs from it with `--require-hashes`.
-  `requirements.txt` keeps the human-edited version ranges. Regenerate the lock after
-  changing `requirements.txt` with the command at the top of the lock file.
-- `.github/dependabot.yml` opens weekly update PRs (grouped minor/patch for pip and npm,
-  separate PRs for major versions) so upgrades are reviewed instead of arriving silently.
+### Turnstile details
 
-### Bot verification (Cloudflare Turnstile, optional)
+- Backend `TURNSTILE_SECRET_KEY`, frontend `VITE_TURNSTILE_SITE_KEY` (a GitHub repository
+  variable for the Pages build). The two must come from the same Turnstile widget.
+- In the Cloudflare dashboard, set the widget's hostnames to your site's host (e.g.
+  `csniderdev.github.io`). The server also checks that the token's hostname is one of
+  `FRONTEND_ORIGIN`'s.
+- Tokens are single-use and expire after 5 minutes; the site resets the widget after
+  every submit.
 
-- Backend: set `TURNSTILE_SECRET_KEY` to require a valid Turnstile token on every
-  build/revamp request; leave it empty to disable (default, safe for local dev).
-- Frontend: set `VITE_TURNSTILE_SITE_KEY` to render the widget on the build form and the
-  revamp box; leave it empty and the widget doesn't render at all.
-- Get a site/secret key pair at <https://dash.cloudflare.com/> → Turnstile (free). The two
-  keys must be set together — the backend won't accept tokens from a mismatched key.
+### Other protections
 
-### Request size limits (`backend/app/models/schemas.py`)
+- **Security headers** on every response: `nosniff`, `X-Frame-Options: DENY`, a `default-src 'none'`
+  CSP, HSTS.
+- **CORS** only allows `FRONTEND_ORIGIN` and only the `Content-Type` and `X-Access-Code`
+  headers. CORS only restrains browsers, which is why the Origin check and Turnstile run
+  on the server.
+- **Pinned dependencies**: `backend/requirements-lock.txt` is hash-checked on Render;
+  Dependabot opens weekly update PRs.
+- **Monitoring**: `GET /api/health` shows `llm_calls_today`, `llm_tokens_today`, their
+  limits and `builds_running`. `ALERT_WEBHOOK_URL` (any endpoint accepting `{"text": ...}`, e.g.
+  a Slack webhook) is notified at 80% and 100% of the daily call budget.
 
-- `prompt`/`change_request` were already capped at 4000 chars. Added: `gamechangers` /
-  `banned_list` capped at 500 entries each, and `previous_decklist` on revamp capped at
-  300 entries — previously unbounded, which meant a client could pad a revamp request to
-  inflate the prompt sent to the LLM.
+### What the in-app budgets don't cover
 
-### Security headers (`backend/app/main.py`)
+The counters live in the server's memory. They reset when the process restarts, and
+Render's free tier sleeps after ~15 idle minutes, so a determined attacker who also
+gets past Turnstile could spend up to the daily budget again after each restart. Running
+more than one process or instance would also give each one its own budget. That is why
+the provider-side limit below matters.
 
-- Every response gets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-  `Referrer-Policy: same-origin`, a restrictive `Content-Security-Policy` (this is a pure
-  JSON API, so `default-src 'none'`), and `Strict-Transport-Security` (only meaningful
-  once you're actually served over HTTPS — see below).
+## Setup before going live
 
-### CORS
+1. **Rotate the LLM API key** used during development, and keep the new one only in
+   Render's environment (never in git).
+2. **Put a hard limit on spending at the provider.** This is the only guarantee about your card.
+   - Gemini: the free tier (an API key in a project with no billing) can't charge
+     anything; requests over its quota simply fail and the app falls back. Note that on the free tier
+     Google may use prompts to improve its products. If you enable billing, lower the
+     Generative Language API's request quotas (Google Cloud console > IAM & Admin >
+     Quotas, e.g. requests per day) to what the app should ever need, and add a billing budget
+     alert. Google's budgets only alert by default, so the quota is what actually stops
+     requests.
+   - OpenAI: use a dedicated project with its own key, set the project's monthly budget
+     and usage limits (platform.openai.com > Settings > Limits), and load only a small
+     prepaid credit balance. With auto-recharge off, the balance is the hard ceiling.
+3. **Create the Turnstile widget** (Cloudflare dashboard > Turnstile, free) with your site's
+   hostname. Set `TURNSTILE_SECRET_KEY` on Render and `VITE_TURNSTILE_SITE_KEY` as a GitHub
+   repository variable, then redeploy both.
+4. **Set `FRONTEND_ORIGIN`** on Render to exactly your site's origin (scheme + host, no
+   path), e.g. `https://csniderdev.github.io`.
+5. **Configure the client IP** as described above (`TRUST_X_FORWARDED_FOR` +
+   `TRUSTED_PROXY_HOPS`, or `CLIENT_IP_HEADER`).
+6. **Pick budgets you're comfortable with.** `render.yaml` starts at 100 calls and 1M
+   estimated tokens a day, about 20-30 builds. At Gemini 2.5 Flash's paid rates that's
+   well under a dollar a day; check current pricing for your model.
+7. **Optional:** `ACCESS_CODE` for a friends-only site; `ALERT_WEBHOOK_URL` for usage
+   alerts; Cloudflare in front of the API for edge rate limiting (and then
+   `CLIENT_IP_HEADER=CF-Connecting-IP`).
 
-- `FRONTEND_ORIGIN` now accepts a comma-separated list, so you can allow your production
-  domain and (optionally) a staging domain without wildcarding. Set it to your real
-  production origin(s) only — don't leave it pointed at `localhost` in production.
-
-## What you still need to do manually
-
-None of this is code the app can enforce on its own — it's account/infrastructure setup.
-
-1. **Rotate your LLM API key (Gemini or OpenAI)** before going live. It's been sitting in a local
-   `backend/.env` during development (never committed — `.gitignore` already excludes
-   `.env`); rotating it means a leaked dev copy can't be used against your production
-   deployment.
-2. **Set a budget alert (and hard quota, if your plan supports it) on the LLM API key**
-   in Google AI Studio / Google Cloud Console (or, for OpenAI, a monthly budget limit
-   under platform.openai.com → Settings → Limits), so a bug or a bypass of the app-level
-   protections above still can't produce a surprise bill. If it's a Google Cloud API key
-   rather than an AI Studio key, also restrict it to the Generative Language API and, if
-   possible, your server's IP.
-3. **Put a CDN/WAF in front of the deployment** — Cloudflare's free tier is enough. This
-   gets you edge-level DDoS protection, bot scoring, and rate limiting before traffic even
-   reaches uvicorn, and it's also what makes `TRUST_X_FORWARDED_FOR=true` safe to enable
-   (Cloudflare overwrites `X-Forwarded-For` on every request it proxies, so the header
-   can no longer be spoofed by the client once Cloudflare sits in front of you).
-4. **Enforce HTTPS end-to-end** and run uvicorn behind a real reverse proxy (nginx, Caddy,
-   or your platform's built-in one) rather than exposing it directly on the internet.
-5. **Get and configure Turnstile keys** if you want the bot-verification gate active (see
-   above) — without them the app runs exactly as it does today.
-6. **Set up basic alerting** — at minimum, watch the `llm_calls_today` field on
-   `/api/health` or wire up `ALERT_WEBHOOK_URL` so you find out about a usage spike before
-   your monthly bill does.
-
-See `backend/.env.example` and `frontend/.env.example` for every environment variable
-mentioned above with its default value.
+See `backend/.env.example` and `frontend/.env.example` for every setting and its default.

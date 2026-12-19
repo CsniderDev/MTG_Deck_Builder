@@ -23,6 +23,7 @@ from ..constants import gamechanger_limit, GAMECHANGERS
 from ..models.schemas import (
     BRACKET_DESCRIPTIONS,
     BuildDeckRequest,
+    DeckGuide,
     DeckPlan,
     DeckResponse,
     DeckSubstitution,
@@ -67,6 +68,7 @@ from .concept_sources import (
     research_entries,
     theme_names,
 )
+from .deck_guide import clean_guide, deck_facts, facts_text, fallback_guide, powered_finishers
 from .deck_roles import (
     JOB_ROLES,
     commander_jobs as _commander_jobs,
@@ -522,6 +524,17 @@ class DeckBuilder:
                 win_conditions, pool, decklist, len(identity & set("WUBRG"))
             )
             notes.extend(win_notes)
+        strategy = (
+            _concrete_strategy(str(plan.get("strategy") or ""), win_summary, win_names) if has_prompt else ""
+        )
+        # The play guide is written from the final deck; its overview becomes the
+        # explanation (the selection's own explanation is the fallback).
+        guide = await self._deck_guide(
+            command_zone, command_cards, request.bracket, request.prompt, strategy, decklist,
+            win_names, explain_wins=False,
+        )
+        if guide.source == "llm" and guide.overview:
+            explanation = guide.overview
         if win_text:
             explanation = f"{explanation}\n\n{win_text}"
         stages["assemble+finish"] = time.monotonic()
@@ -538,9 +551,10 @@ class DeckBuilder:
             notes=notes,
             substitutions=[],
             source=source,
+            guide=guide,
             plan=(
                 DeckPlan(
-                    strategy=_concrete_strategy(str(plan.get("strategy") or ""), win_summary, win_names)[:2000],
+                    strategy=strategy[:2000],
                     theme_queries=theme_queries,
                     budget=budget,
                     avoid_queries=avoid_queries,
@@ -702,6 +716,19 @@ class DeckBuilder:
             notes.append(
                 deck_shape_note(decklist, _revision_targets(ctx.command_cards, request.bracket), request.bracket)
             )
+        # A guide to the whole revised deck (the explanation covers what changed).
+        colors = len(set(ctx.command_zone.get("color_identity") or []) & set("WUBRG"))
+        guide = await self._deck_guide(
+            ctx.command_zone,
+            ctx.command_cards,
+            request.bracket,
+            ctx.concept,
+            ctx.plan_strategy,
+            decklist,
+            powered_finishers(decklist, colors),
+            use_llm=llm_result is not None,
+        )
+        mark("guide")
         substitutions = await self._hydrate_substitutions(substitutions, prefetched_cards)
         mark("finish")
         _log_stage_times("Revamp", started, stages)
@@ -726,6 +753,8 @@ class DeckBuilder:
             notes=notes,
             substitutions=substitutions,
             source=source,
+            guide=guide,
+            revision=True,
             plan=_carry_plan(
                 _direction_plan(ctx.prior_plan, ctx.direction, notes)
                 if ctx.direction is not None and llm_result is not None
@@ -747,6 +776,37 @@ class DeckBuilder:
             )
         self._cache_set(cache_key, response)
         return response
+
+    async def _deck_guide(
+        self,
+        command_zone: dict[str, Any],
+        command_cards: list[dict[str, Any]],
+        bracket: int,
+        concept: str,
+        strategy: str,
+        decklist: list[MagicCard],
+        win_conditions: Iterable[str] = (),
+        explain_wins: bool = True,
+        use_llm: bool = True,
+    ) -> DeckGuide:
+        """How to play the final deck: overview, early/mid/late game, opening hand.
+
+        The LLM writes it from the deck's facts (``deck_guide``); without the LLM, or if
+        it fails, the guide is written from the facts in code.
+        """
+        facts = deck_facts(decklist, command_cards, win_conditions)
+        fallback = fallback_guide(facts, strategy)
+        if not (use_llm and self._llm.enabled):
+            return fallback
+        raw = await self._llm.write_guide(
+            commander=command_zone,
+            bracket=bracket,
+            concept=concept,
+            strategy=strategy,
+            facts=facts_text(facts),
+            explain_wins=explain_wins,
+        )
+        return clean_guide(raw, fallback)
 
     async def _apply_revision_with_retry(
         self,

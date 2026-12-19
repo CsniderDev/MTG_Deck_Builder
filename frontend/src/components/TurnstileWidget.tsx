@@ -34,9 +34,13 @@ function loadTurnstileScript(): Promise<void> {
 
 export interface TurnstileWidgetProps {
   onTokenChange: (token: string) => void;
+  /** 'build' or 'revamp': the server rejects a token issued for the other action. */
+  action?: string;
+  /** Change it after each submit: a token works once, so the widget issues a new one. */
+  resetKey?: number;
 }
 
-export default function TurnstileWidget({ onTokenChange }: TurnstileWidgetProps): React.ReactElement | null {
+export default function TurnstileWidget({ onTokenChange, action, resetKey = 0 }: TurnstileWidgetProps): React.ReactElement | null {
   /**
    * Render a Cloudflare Turnstile bot challenge and report the verification token upward.
    * Renders nothing and never calls onTokenChange when VITE_TURNSTILE_SITE_KEY isn't set,
@@ -68,6 +72,7 @@ export default function TurnstileWidget({ onTokenChange }: TurnstileWidgetProps)
     const container = containerRef.current;
     widgetIdRef.current = window.turnstile.render(container, {
       sitekey: SITE_KEY,
+      ...(action ? { action } : {}),
       callback: (token: string) => onTokenChange(token),
       'expired-callback': () => onTokenChange(''),
       'error-callback': () => onTokenChange(''),
@@ -78,7 +83,14 @@ export default function TurnstileWidget({ onTokenChange }: TurnstileWidgetProps)
         widgetIdRef.current = undefined;
       }
     };
-  }, [scriptReady, onTokenChange]);
+  }, [scriptReady, onTokenChange, action]);
+
+  useEffect(() => {
+    // Skip the first render; afterwards each new resetKey means the token was spent.
+    if (!resetKey || !widgetIdRef.current || !window.turnstile) return;
+    onTokenChange('');
+    window.turnstile.reset(widgetIdRef.current);
+  }, [resetKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!SITE_KEY) return null;
   return <div className="turnstile-widget" ref={containerRef} />;

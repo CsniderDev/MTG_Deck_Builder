@@ -106,6 +106,17 @@ class RevampDeckRequest(BaseModel):
     plan: Optional[DeckPlan] = None
 
 
+class DeckGuide(BaseModel):
+    """How to play the finished deck, written for players new to Commander."""
+
+    overview: str = ""
+    early_game: str = ""
+    mid_game: str = ""
+    late_game: str = ""
+    opening_hand: str = ""
+    source: Literal["llm", "heuristic"] = "heuristic"
+
+
 class DeckResponse(BaseModel):
     version: int
     commander: MagicCard
@@ -119,6 +130,11 @@ class DeckResponse(BaseModel):
     substitutions: list[DeckSubstitution] = Field(default_factory=list)
     source: Literal["llm", "heuristic"]
     plan: Optional[DeckPlan] = None
+    # A play guide for the final deck (overview, early/mid/late game, opening hand).
+    guide: Optional[DeckGuide] = None
+    # True when this response revised a deck: ``explanation`` then describes the changes
+    # and ``guide.overview`` the whole deck.
+    revision: bool = False
 
 
 class AutocompleteResponse(BaseModel):

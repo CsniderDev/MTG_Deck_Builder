@@ -13,8 +13,10 @@ import json
 import logging
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 import httpx
 from ..config import get_settings
@@ -193,6 +195,30 @@ def _classify_llm_error(exc: Exception) -> str:
     return f"unexpected error calling the model ({type(exc).__name__})"
 
 
+# Calls made / allowed for the request being served (set by ``llm_call_scope``).
+_request_calls: ContextVar[Optional[list[int]]] = ContextVar("llm_request_calls", default=None)
+
+# Rough characters per token, for the daily token budget (no tokenizer needed).
+CHARS_PER_TOKEN = 4
+
+
+@contextmanager
+def llm_call_scope(limit: int) -> Iterator[None]:
+    """Allow at most ``limit`` LLM calls inside this block (one build or revision).
+
+    Tasks started inside the block copy the context, so they share the count.
+    """
+    token = _request_calls.set([0, max(1, limit)])
+    try:
+        yield
+    finally:
+        _request_calls.reset(token)
+
+
+def estimate_tokens(text: str) -> int:
+    return (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
 class LLMService:
     def __init__(self) -> None:
         """Initialize the configured LLM provider when its API key is set."""
@@ -209,6 +235,8 @@ class LLMService:
         self._daily_call_limit = settings.llm_daily_call_limit
         self._call_count = 0
         self._call_count_date = self._today()
+        self._daily_token_limit = settings.llm_daily_token_limit
+        self._tokens_today = 0
         self._alert_webhook_url = settings.alert_webhook_url
         self._alerted_thresholds: set[int] = set()
 
@@ -239,6 +267,17 @@ class LLMService:
         return self._call_count
 
     @property
+    def tokens_today(self) -> int:
+        """Report the estimated LLM tokens (prompt + reply) used so far today."""
+        if self._today() != self._call_count_date:
+            return 0
+        return self._tokens_today
+
+    @property
+    def daily_token_limit(self) -> int:
+        return self._daily_token_limit
+
+    @property
     def daily_call_limit(self) -> int:
         """Report the configured daily LLM call ceiling."""
         return self._daily_call_limit
@@ -247,16 +286,20 @@ class LLMService:
     def _today() -> date:
         return datetime.now(timezone.utc).date()
 
-    def _check_and_increment_budget(self) -> bool:
-        """Consume one unit of the daily LLM call budget; return False once exhausted."""
+    def _check_and_increment_budget(self, prompt_tokens: int = 0) -> bool:
+        """Consume one daily call (and reserve the prompt's tokens); False once exhausted."""
         today = self._today()
         if today != self._call_count_date:
             self._call_count_date = today
             self._call_count = 0
+            self._tokens_today = 0
             self._alerted_thresholds.clear()
         if self._call_count >= self._daily_call_limit:
             return False
+        if self._daily_token_limit and self._tokens_today + prompt_tokens > self._daily_token_limit:
+            return False
         self._call_count += 1
+        self._tokens_today += prompt_tokens
         self._maybe_alert_budget_threshold()
         return True
 
@@ -460,6 +503,61 @@ class LLMService:
             '"notes": "<one sentence on what you found>"}\n'
         )
         return await self._generate_json(prompt, research=True)
+
+    async def write_guide(
+        self,
+        commander: dict[str, Any],
+        bracket: int,
+        concept: str,
+        strategy: str,
+        facts: str,
+        explain_wins: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """A play guide for the finished deck: overview, early/mid/late game, opening hand.
+
+        ``facts`` is ``deck_guide.facts_text`` (roles with every card, curve, opening-hand
+        odds). ``explain_wins`` is False for builds, whose checked win conditions the server
+        writes itself.
+        """
+        if self._provider is None:
+            return None
+        wins = (
+            "and how it wins - only through the checked win conditions listed"
+            if explain_wins
+            else "but not its win conditions (the server lists them separately)"
+        )
+        prompt = (
+            "You are a Magic: The Gathering Commander coach. Write a play guide for this finished "
+            "deck for a player who may be new to Commander.\n\n"
+            f"Commander: {commander.get('name')}\n"
+            f"Oracle text: {commander.get('oracle_text') or '(none)'}\n"
+            f"Bracket {bracket}. Concept: {concept or '(none)'}\n"
+            f"Game plan: {strategy or '(not recorded)'}\n"
+            f"{facts}\n\n"
+            "Respond ONLY with a JSON object:\n"
+            "{\n"
+            f'  "overview": "<2 short paragraphs: what the deck does, its engine and how its key '
+            f'cards work together, its interaction, {wins}>",\n'
+            '  "early_game": "<turns 1-3 goal, 2-3 sentences>",\n'
+            '  "mid_game": "<turns 4-6 goal, 2-3 sentences>",\n'
+            '  "late_game": "<turn 7+ goal, 2-3 sentences: which win conditions listed above end '
+            'the game and what they do (drain, damage, extra combat...)>",\n'
+            '  "opening_hand": "<2-4 sentences: what a keepable 7-card hand has - how many lands '
+            'and which colors, which kinds of cards (ramp, card draw, interaction, a theme piece) '
+            'and WHY for this deck - and when to mulligan>"\n'
+            "}\n"
+            "Rules:\n"
+            "- Use only cards from the lists above, as examples (\"cheap ramp such as Arcane "
+            "Signet\"); the opening hand describes kinds of cards, not exact cards.\n"
+            "- Be specific to this deck and use its numbers: the land count and opening-hand "
+            "odds, the turn the commander comes down, what the commander does itself (if it "
+            "draws cards, an early commander matters more than draw spells in hand).\n"
+            "- Plain language, no greeting; briefly explain terms a new player may not know "
+            "(ramp = extra mana, interaction = answers to opponents' cards).\n"
+            "- Never use overwhelm, overwhelming, massive, unstoppable, relentless or dominate - "
+            "say what actually happens (\"each token that dies drains every opponent for 1\").\n"
+        )
+        return await self._generate_json(prompt)
 
     async def plan_revision(
         self,
@@ -871,16 +969,24 @@ class LLMService:
                 provider.label,
             )
             return None
-        if not self._check_and_increment_budget():
-            self.last_failure_reason = (
-                f"the daily limit of {self._daily_call_limit} LLM calls has been reached"
-            )
+        scope = _request_calls.get()
+        if scope is not None and scope[0] >= scope[1]:
+            self.last_failure_reason = f"this request already used its {scope[1]} LLM calls"
+            logger.warning("Per-request LLM call cap (%d) reached; skipping the call.", scope[1])
+            return None
+        if not self._check_and_increment_budget(estimate_tokens(prompt)):
+            self.last_failure_reason = "the daily LLM limit has been reached"
             logger.warning(
-                "Daily LLM call budget (%d) exhausted; skipping request and falling back "
-                "to the heuristic path.",
+                "Daily LLM budget exhausted (%d/%d calls, ~%d/%d tokens); skipping request "
+                "and falling back to the heuristic path.",
+                self._call_count,
                 self._daily_call_limit,
+                self._tokens_today,
+                self._daily_token_limit,
             )
             return None
+        if scope is not None:
+            scope[0] += 1
         logger.info(
             "%s request: model=%s prompt_chars=%d", provider.label, provider.model, len(prompt)
         )
@@ -919,6 +1025,7 @@ class LLMService:
             self.last_failure_reason = "the model returned no response"
             self._record_llm_failure()
             return None
+        self._tokens_today += estimate_tokens(text)
         logger.info("%s response: %d chars", provider.label, len(text))
         parsed = self._extract_json(text)
         if parsed is None:

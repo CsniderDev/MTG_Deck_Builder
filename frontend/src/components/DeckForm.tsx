@@ -46,6 +46,7 @@ export default function DeckForm({
   const [secondaryLabel, setSecondaryLabel] = useState<string>('');
   const [secondaryOptions, setSecondaryOptions] = useState<string[]>([]);
   const [turnstileToken, setTurnstileToken] = useState<string>('');
+  const [turnstileReset, setTurnstileReset] = useState<number>(0);
 
   useEffect(() => {
     setCommander(initial?.commander ?? '');
@@ -121,6 +122,8 @@ export default function DeckForm({
     if (budgetValue !== undefined) commonValues.budget = budgetValue;
     // Commander lines in a pasted list are dropped when App parses it (parseDecklistText).
     onSubmit(isExistingMode ? { ...commonValues, decklist_text: decklistText.trim() } : commonValues);
+    // The token is single-use: get a fresh one for the next request.
+    if (turnstileToken) setTurnstileReset((n) => n + 1);
   }
 
   return (
@@ -206,7 +209,11 @@ export default function DeckForm({
       )}
 
       <div className="form-actions field--full">
-        <TurnstileWidget onTokenChange={setTurnstileToken} />
+        <TurnstileWidget
+          onTokenChange={setTurnstileToken}
+          action={isExistingMode ? 'revamp' : 'build'}
+          resetKey={turnstileReset}
+        />
         <button
           type="submit"
           className="primary"

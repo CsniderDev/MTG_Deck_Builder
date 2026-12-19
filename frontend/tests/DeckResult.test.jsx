@@ -192,4 +192,32 @@ describe('DeckResult', () => {
     expect(onRevertSubstitution).toHaveBeenCalledTimes(1);
     expect(onRevertSubstitution.mock.calls[0][0].removed[0].name).toBe('Cultivate');
   });
+
+  const guide = {
+    overview: 'Whole-deck overview.',
+    early_game: 'Ramp early.',
+    mid_game: 'Build the engine.',
+    late_game: 'Close it out.',
+    opening_hand: 'Keep three lands and a ramp piece.',
+    source: 'llm',
+  };
+
+  it('shows the play guide for a build, using the explanation as the overview', () => {
+    const deck = makeDeck({ explanation: 'Build overview.\n\nHow this deck wins: drains.', guide });
+    render(<DeckResult deck={deck} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
+    expect(screen.getByRole('heading', { name: 'About this deck' })).toBeInTheDocument();
+    expect(screen.getByText('Build overview.')).toBeInTheDocument();
+    expect(screen.getByText('Ramp early.')).toBeInTheDocument();
+    expect(screen.getByText('Turn 7+')).toBeInTheDocument();
+    expect(screen.getByText('Keep three lands and a ramp piece.')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Explanation' })).not.toBeInTheDocument();
+  });
+
+  it('shows what changed and the whole-deck overview after a revision', () => {
+    const deck = makeDeck({ version: 2, revision: true, explanation: 'Swapped in more removal.', guide });
+    render(<DeckResult deck={deck} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
+    expect(screen.getByRole('heading', { name: 'What changed in v2' })).toBeInTheDocument();
+    expect(screen.getByText('Swapped in more removal.')).toBeInTheDocument();
+    expect(screen.getByText('Whole-deck overview.')).toBeInTheDocument();
+  });
 });

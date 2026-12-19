@@ -386,6 +386,8 @@ one-by-one `get_card` recovery after `_MAX_INDIVIDUAL_RECOVERY` names: with pool
 names, per-name recovery took minutes and triggered 60s rate-limit penalties. The pool treats network
 errors (`httpx.HTTPError`) like failed searches, and EDHREC failures just leave that source empty.
 
+**Every build and revision ends with a play guide** (`services/deck_guide.py`, `DeckResponse.guide`). `deck_facts` counts the final deck (lands, basics, creatures, curve, average mana value, cards per role, the commander's own jobs) and `hand_odds` gives opening-hand odds (hypergeometric: 2-4 lands, cheap ramp, interaction); `LLMService.write_guide` (one extra LLM call, ~3s) turns those facts and the powered win conditions into `overview`, `early_game` (turns 1-3), `mid_game` (4-6), `late_game` (7+) and `opening_hand` (what to look for, not exact cards). `clean_guide` drops vague sentences (`VAGUE_WIN_RE`), trims each field at a sentence end (`MAX_GUIDE_FIELD`) and fills gaps from `fallback_guide`, which is also the whole guide when the LLM is off (`source="heuristic"`). A build's explanation is the guide's overview (plus "How this deck wins"); a revision keeps its change notes as the explanation and sets `revision=True`, so `DeckGuide.tsx` shows the overview under "About this deck" and the aside says "What changed in vN".
+
 **Commander autocomplete is answered from memory.** At startup (`lifespan`) `ScryfallClient.start_commander_index`
 loads every commander name (`is:commander`, EDHREC order, ~3,900 names, ~23 pages, ~25s) in the background and
 refreshes it daily; `autocomplete_commanders` then matches locally (`_name_key` ignores accents, apostrophes and
@@ -428,6 +430,22 @@ all. `BuildDeckRequest`/`RevampDeckRequest` also carry an optional `turnstile_to
 `TURNSTILE_SECRET_KEY` is set, both routes verify it against Cloudflare's siteverify endpoint before doing
 any work, and reject with 400 if it's missing/invalid. All of this is off by default (rate limiting aside)
 and safe for local dev — nothing here requires configuration to keep working.
+
+**Deployment guards** (`backend/app/guards.py`; table and setup in `SECURITY.md`). Both LLM routes go
+through `main._guarded_llm_work`: `check_origin` (allowed `FRONTEND_ORIGIN` only; on with
+`APP_ENV=production` or `ENFORCE_ORIGIN`), the access code, `verify_turnstile` (also checks the token's
+hostname against `FRONTEND_ORIGIN` and its action, `build`/`revamp`), then `build_slots.acquire`
+(`BuildSlots`: one running build per client, `MAX_CONCURRENT_BUILDS` overall; refused, never queued) and
+`llm.llm_call_scope(LLM_MAX_CALLS_PER_REQUEST)`, a ContextVar count that `_generate_json` checks; it is set
+before `_run_while_connected` starts the task so the task's copied context shares it. `LLMService` also
+keeps an estimated daily token budget (`LLM_DAILY_TOKEN_LIMIT`, `estimate_tokens` = chars/4, the prompt
+reserved before the call), and the providers pass `LLM_MAX_OUTPUT_TOKENS`. `BodySizeLimitMiddleware`
+(outermost, pure ASGI) refuses bodies over `MAX_BODY_BYTES`. `guards.client_ip` reads `CLIENT_IP_HEADER`,
+or `X-Forwarded-For` `TRUSTED_PROXY_HOPS` from the right (the left end can be forged).
+`validate_production_settings` stops a production server from starting without Turnstile (or
+`ALLOW_WITHOUT_TURNSTILE` + `ACCESS_CODE`) or with a localhost origin; production also hides `/docs`. The
+frontend's `TurnstileWidget` takes `action` and a `resetKey` that the forms bump after each submit (tokens
+are single-use). Tests that need other guard settings patch `guards.get_settings` (`tests/test_guards.py`).
 
 ### Card hydration
 

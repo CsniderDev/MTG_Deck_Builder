@@ -5,9 +5,8 @@ import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
-import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -15,9 +14,16 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIASGIMiddleware
 from starlette.datastructures import MutableHeaders
-from slowapi.util import get_remote_address
 
 from .config import get_settings
+from .guards import (
+    BodySizeLimitMiddleware,
+    BuildSlots,
+    check_origin,
+    client_ip,
+    validate_production_settings,
+    verify_turnstile,
+)
 from .models.schemas import (
     AutocompleteResponse,
     BannedListResponse,
@@ -29,7 +35,7 @@ from .models.schemas import (
 )
 from .services.deck_builder import DeckBuilder, DeckBuilderError
 from .services.edhrec import EDHRecClient
-from .services.llm import LLMService
+from .services.llm import LLMService, llm_call_scope
 from .services.scryfall import ScryfallClient
 
 logging.basicConfig(
@@ -61,29 +67,23 @@ async def lifespan(app: FastAPI):
 
 
 settings = get_settings()
+# A production server without its guards would let anyone spend the LLM budget.
+validate_production_settings(settings)
 
 
 def _client_ip_key(request: Request) -> str:
-    """Resolve the rate-limit identity for a request.
-
-    Only trusts the client-supplied ``X-Forwarded-For`` header when
-    ``TRUST_X_FORWARDED_FOR`` is explicitly enabled, which should only happen
-    when this app sits behind a proxy/CDN that overwrites that header itself
-    (Cloudflare, nginx, etc). Trusting it without a proxy in front would let
-    any client spoof its rate-limit identity and bypass the limits below.
-    """
-    if settings.trust_x_forwarded_for:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-    return get_remote_address(request)
+    """Resolve the rate-limit identity for a request (see ``guards.client_ip``)."""
+    return client_ip(request)
 
 
 limiter = Limiter(key_func=_client_ip_key, default_limits=["60/minute"])
 _BUILD_MINUTE_LIMIT = "5/minute"
 _BUILD_DAILY_LIMIT = f"{settings.daily_ip_limit}/day"
 
-app = FastAPI(title="MTG Commander Deck Builder", version="0.1.0", lifespan=lifespan)
+# Production hides the interactive docs and schema: no need to advertise the API.
+_docs = {} if not settings.is_production else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+app = FastAPI(title="MTG Commander Deck Builder", version="0.1.0", lifespan=lifespan, **_docs)
+build_slots = BuildSlots()
 app.state.limiter = limiter
 
 
@@ -141,9 +141,11 @@ app.add_middleware(
     allow_origins=settings.frontend_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "X-Access-Code"],
 )
 app.add_middleware(SecurityHeadersMiddleware)
+# Outermost: refuse oversized bodies before anything else reads them.
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 def _require_access_code(request: Request) -> None:
@@ -157,27 +159,6 @@ def _require_access_code(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Access code required. Ask the site owner for it.")
 
 
-_TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
-
-
-async def _verify_turnstile_token(token: Optional[str], remote_ip: str) -> bool:
-    """Verify a Cloudflare Turnstile token; a no-op that always passes when unconfigured."""
-    secret = settings.turnstile_secret_key
-    if not secret:
-        return True
-    if not token:
-        return False
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                _TURNSTILE_VERIFY_URL,
-                data={"secret": secret, "response": token, "remoteip": remote_ip},
-            )
-        result = response.json()
-    except Exception as exc:  # noqa: BLE001 - verification failures must not crash the request
-        logger.warning("Turnstile verification request failed: %s", exc)
-        return False
-    return bool(result.get("success"))
 
 
 @app.get("/api/health")
@@ -189,6 +170,9 @@ async def health() -> dict[str, object]:
         "llm_provider": getattr(app.state.llm, "provider_label", None),
         "llm_calls_today": getattr(app.state.llm, "calls_today", None),
         "llm_daily_call_limit": getattr(app.state.llm, "daily_call_limit", None),
+        "llm_tokens_today": getattr(app.state.llm, "tokens_today", None),
+        "llm_daily_token_limit": getattr(app.state.llm, "daily_token_limit", None),
+        "builds_running": build_slots.running,
         "access_code_required": bool(settings.access_code),
     }
 
@@ -229,20 +213,49 @@ async def _run_while_connected(request: Request, work: Awaitable[Any]) -> Any:
             task.cancel()
 
 
+async def _guarded_llm_work(
+    request: Request,
+    turnstile_token: Optional[str],
+    action: str,
+    work: Callable[[Any], Awaitable[DeckResponse]],
+    payload: Any,
+) -> Any:
+    """Run a build/revision only after every guard passes (see app/guards.py).
+
+    Rate limits already ran (decorators). Then: Origin, access code, Turnstile, a build
+    slot, and an LLM call cap for this one request.
+    """
+    check_origin(request)
+    _require_access_code(request)
+    client = _client_ip_key(request)
+    if not await verify_turnstile(turnstile_token, client, action):
+        raise HTTPException(status_code=400, detail="Human verification failed. Please retry.")
+    async with build_slots.acquire(client):
+        # X-Forwarded-For is logged so you can check which entry is the real client
+        # (see TRUSTED_PROXY_HOPS / CLIENT_IP_HEADER in SECURITY.md).
+        logger.info(
+            "Starting %s for %s (%d running; x-forwarded-for=%r)",
+            action,
+            client,
+            build_slots.running,
+            request.headers.get("x-forwarded-for"),
+        )
+        with llm_call_scope(settings.llm_max_calls_per_request):
+            # The scope is set before the task starts, so the task's copied context sees it.
+            try:
+                return await _run_while_connected(request, work(payload))
+            except ClientDisconnected:
+                return Response(status_code=CLIENT_CLOSED_REQUEST)
+            except DeckBuilderError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/decks/build", response_model=DeckResponse)
 @limiter.limit(_BUILD_MINUTE_LIMIT)
 @limiter.limit(_BUILD_DAILY_LIMIT)
 async def build_deck(request: Request, payload: BuildDeckRequest) -> DeckResponse:
     """Build a brand-new commander deck from a commander and optional concept prompt."""
-    _require_access_code(request)
-    if not await _verify_turnstile_token(payload.turnstile_token, _client_ip_key(request)):
-        raise HTTPException(status_code=400, detail="Human verification failed. Please retry.")
-    try:
-        return await _run_while_connected(request, app.state.builder.build(payload))
-    except ClientDisconnected:
-        return Response(status_code=CLIENT_CLOSED_REQUEST)
-    except DeckBuilderError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _guarded_llm_work(request, payload.turnstile_token, "build", lambda p: app.state.builder.build(p), payload)
 
 
 @app.post("/api/decks/revamp", response_model=DeckResponse)
@@ -250,15 +263,7 @@ async def build_deck(request: Request, payload: BuildDeckRequest) -> DeckRespons
 @limiter.limit(_BUILD_DAILY_LIMIT)
 async def revamp_deck(request: Request, payload: RevampDeckRequest) -> DeckResponse:
     """Revise an existing decklist according to the user's requested changes."""
-    _require_access_code(request)
-    if not await _verify_turnstile_token(payload.turnstile_token, _client_ip_key(request)):
-        raise HTTPException(status_code=400, detail="Human verification failed. Please retry.")
-    try:
-        return await _run_while_connected(request, app.state.builder.revamp(payload))
-    except ClientDisconnected:
-        return Response(status_code=CLIENT_CLOSED_REQUEST)
-    except DeckBuilderError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _guarded_llm_work(request, payload.turnstile_token, "revamp", lambda p: app.state.builder.revamp(p), payload)
 
 
 @app.get("/api/cards/autocomplete", response_model=AutocompleteResponse)

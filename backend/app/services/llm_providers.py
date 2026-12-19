@@ -55,12 +55,16 @@ class GeminiProvider:
     name = "gemini"
     label = "Gemini"
 
-    def __init__(self, api_key: str, model: str, thinking_budget: int = -1) -> None:
+    def __init__(
+        self, api_key: str, model: str, thinking_budget: int = -1, max_output_tokens: int = 8192
+    ) -> None:
         from google import genai
         from google.genai import types as genai_types
 
         self.model = model
         self._thinking_budget = thinking_budget
+        # Caps each reply's length (and cost). Thinking tokens count toward it.
+        self._max_output_tokens = max_output_tokens
         # Pin the API version: google-genai 3.x defaults to "v1", which rejects JSON mode
         # ("JSON mode is not enabled for api version v1"). v1beta works on 2.x and 3.x.
         self._client = genai.Client(
@@ -76,6 +80,7 @@ class GeminiProvider:
             contents=prompt,
             config=genai_types.GenerateContentConfig(
                 response_mime_type="application/json",
+                max_output_tokens=self._max_output_tokens,
                 thinking_config=(
                     genai_types.ThinkingConfig(thinking_budget=self._thinking_budget)
                     if self._thinking_budget >= 0
@@ -93,6 +98,7 @@ class GeminiProvider:
             contents=prompt,
             config=genai_types.GenerateContentConfig(
                 tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+                max_output_tokens=self._max_output_tokens,
                 thinking_config=(
                     genai_types.ThinkingConfig(thinking_budget=self._thinking_budget)
                     if self._thinking_budget >= 0
@@ -129,10 +135,11 @@ class OpenAIProvider:
     name = "openai"
     label = "ChatGPT"
 
-    def __init__(self, api_key: str, model: str) -> None:
+    def __init__(self, api_key: str, model: str, max_output_tokens: int = 8192) -> None:
         from openai import AsyncOpenAI
 
         self.model = model
+        self._max_output_tokens = max_output_tokens
         self._client = AsyncOpenAI(api_key=api_key)
 
     async def generate_json_text(self, prompt: str) -> str:
@@ -142,6 +149,7 @@ class OpenAIProvider:
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
+            max_completion_tokens=self._max_output_tokens,
         )
         choice = response.choices[0] if response.choices else None
         message = getattr(choice, "message", None)
@@ -162,7 +170,10 @@ class OpenAIProvider:
         for tool in ("web_search", "web_search_preview"):
             try:
                 response = await self._client.responses.create(
-                    model=self.model, input=prompt, tools=[{"type": tool}]
+                    model=self.model,
+                    input=prompt,
+                    tools=[{"type": tool}],
+                    max_output_tokens=self._max_output_tokens,
                 )
                 break
             except openai.BadRequestError:
@@ -194,13 +205,18 @@ def create_provider(settings: Settings) -> Optional[LLMProvider]:
             logger.info("LLM disabled: LLM_PROVIDER=gemini but GEMINI_API_KEY is not set")
             return None
         return GeminiProvider(
-            settings.gemini_api_key, settings.gemini_model, settings.gemini_thinking_budget
+            settings.gemini_api_key,
+            settings.gemini_model,
+            settings.gemini_thinking_budget,
+            settings.llm_max_output_tokens,
         )
     if provider == "openai":
         if not settings.openai_api_key:
             logger.info("LLM disabled: LLM_PROVIDER=openai but OPENAI_API_KEY is not set")
             return None
-        return OpenAIProvider(settings.openai_api_key, settings.openai_model)
+        return OpenAIProvider(
+            settings.openai_api_key, settings.openai_model, settings.llm_max_output_tokens
+        )
     logger.error(
         "LLM disabled: unknown LLM_PROVIDER=%r (expected one of %s)",
         settings.llm_provider,

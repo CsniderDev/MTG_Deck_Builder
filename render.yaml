@@ -12,6 +12,14 @@ services:
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
+      # Turns on the deployment guards (Origin check, no /docs) and makes the server
+      # refuse to start without TURNSTILE_SECRET_KEY - see SECURITY.md.
+      - key: APP_ENV
+        value: production
+      # Cloudflare Turnstile secret; the matching site key is the GitHub repository
+      # variable VITE_TURNSTILE_SITE_KEY.
+      - key: TURNSTILE_SECRET_KEY
+        sync: false
       - key: PYTHON_VERSION
         value: 3.12.8
       # "gemini" (free tier) or "openai" (ChatGPT, paid API). Set the matching key;
@@ -30,3 +38,8 @@ services:
         value: https://csniderdev.github.io
       - key: LLM_DAILY_CALL_LIMIT
         value: "100"
+      # Estimated tokens (prompt + reply) per day across all users; ~30-50k a build.
+      - key: LLM_DAILY_TOKEN_LIMIT
+        value: "1000000"
+      - key: MAX_CONCURRENT_BUILDS
+        value: "2"

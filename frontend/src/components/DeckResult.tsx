@@ -3,6 +3,7 @@ import type { DeckResponse, DeckSubstitution, MagicCard } from '../types';
 import MagicCardItem from './MagicCard';
 import DeckStats from './DeckStats';
 import DeckDiff from './DeckDiff';
+import DeckGuide from './DeckGuide';
 import TurnstileWidget from './TurnstileWidget';
 import BudgetField, { parseBudget } from './BudgetField';
 
@@ -105,6 +106,7 @@ export default function DeckResult({
   }
   const [copied, setCopied] = useState<boolean>(false);
   const [turnstileToken, setTurnstileToken] = useState<string>('');
+  const [turnstileReset, setTurnstileReset] = useState<number>(0);
 
   const decklistText = useMemo(() => buildDeckText(deck), [deck]);
   const commandZoneSize = deck.secondary_commander ? 2 : 1;
@@ -134,6 +136,8 @@ export default function DeckResult({
       : turnstileToken
         ? await onRevamp(changeRequest.trim(), turnstileToken)
         : await onRevamp(changeRequest.trim());
+    // The token is single-use, whether or not the revision worked.
+    if (turnstileToken) setTurnstileReset((n) => n + 1);
     if (succeeded) {
       setChangeRequest('');
       setRevampBudget('');
@@ -187,6 +191,7 @@ export default function DeckResult({
       </header>
 
       <DeckStats deck={deck} />
+      <DeckGuide deck={deck} />
       {deck?.substitutions?.length ? (
         <DeckDiff substitutions={deck.substitutions} onRevertSubstitution={onRevertSubstitution} />
       ) : null}
@@ -219,10 +224,14 @@ export default function DeckResult({
               <strong>Budget:</strong> ${deck.plan.budget.toFixed(2)} cap on the 99 (kept on every revision)
             </p>
           )}
-          <h3>Explanation</h3>
-          {deck.explanation.split(/\n+/).map((paragraph, idx) => (
-            <p key={idx}>{paragraph}</p>
-          ))}
+          {(deck.revision || !deck.guide) && (
+            <>
+              <h3>{deck.revision ? `What changed in v${deck.version}` : 'Explanation'}</h3>
+              {deck.explanation.split(/\n+/).map((paragraph, idx) => (
+                <p key={idx}>{paragraph}</p>
+              ))}
+            </>
+          )}
 
           <h3>Revamp this deck</h3>
           <form onSubmit={handleRevampSubmit}>
@@ -253,7 +262,7 @@ export default function DeckResult({
               }}
               placeholder="e.g. 'Swap out the infinite combos, add more board wipes, lower the curve.' (Ctrl+Enter to submit)"
             />
-            <TurnstileWidget onTokenChange={setTurnstileToken} />
+            <TurnstileWidget onTokenChange={setTurnstileToken} action="revamp" resetKey={turnstileReset} />
             <button type="submit" className="primary" disabled={revamping || !changeRequest.trim()}>
               {revamping && <span className="spinner" aria-hidden="true" />}
               {revamping ? 'Revamping…' : `Generate v${deck.version + 1}`}

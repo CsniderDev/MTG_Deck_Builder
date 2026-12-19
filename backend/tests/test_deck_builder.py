@@ -212,6 +212,9 @@ class _StubLLM:
         self._payload = payload
         self.enabled = enabled
 
+    async def write_guide(self, **kwargs):
+        return None  # the code-written guide
+
     async def plan_deck(self, **kwargs):
         if self._payload is None:
             return None
@@ -1026,6 +1029,8 @@ async def test_revamp_undoes_swaps_that_break_the_budget():
     assert [(s.removed[0].name, s.added[0].name) for s in result.substitutions] == [("Card 0", "Card 70")]
     assert any("undid 1 swap" in n and "Pricey" in n for n in result.notes)
     assert result.plan.budget == 40.0  # carried to the next revision
+    # A revision explains its changes and comes with a guide to the whole deck.
+    assert result.revision is True and result.guide is not None and result.guide.opening_hand
 
 
 @pytest.mark.asyncio

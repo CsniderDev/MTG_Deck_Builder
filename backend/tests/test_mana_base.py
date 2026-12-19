@@ -204,6 +204,9 @@ class _FixedLLM:
     async def research_cards(self, **kwargs):
         return None
 
+    async def write_guide(self, **kwargs):
+        return None
+
     async def select_cards(self, **kwargs):
         return {"picks": list(self.PICKS), "explanation": "test", "notes": []}
 

@@ -24,6 +24,19 @@ export interface DeckResponse {
   source: DeckSource;
   /** The deck's core game plan, sent back with revisions so they stay on theme. */
   plan?: DeckPlan | null;
+  /** How to play the final deck: overview, early/mid/late game and the opening hand. */
+  guide?: DeckGuide | null;
+  /** True for a revision: ``explanation`` then describes the changes, ``guide.overview`` the deck. */
+  revision?: boolean;
+}
+
+export interface DeckGuide {
+  overview: string;
+  early_game: string;
+  mid_game: string;
+  late_game: string;
+  opening_hand: string;
+  source: DeckSource;
 }
 
 export interface DeckPlan {

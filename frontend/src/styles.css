@@ -630,3 +630,40 @@ button.secondary:hover:not(:disabled) { background: var(--panel-3); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* ---- Play guide ------------------------------------------------------------- */
+.deck-guide {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  margin-bottom: 20px;
+}
+.deck-guide h3 { margin: 0 0 10px; font-size: 17px; }
+.deck-guide h4 { margin: 0 0 6px; font-size: 15px; }
+.deck-guide p { margin: 0 0 10px; font-size: 14px; line-height: 1.6; }
+.deck-guide__overview { max-width: 860px; margin-bottom: 18px; }
+.deck-guide__stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.deck-guide__stage,
+.deck-guide__hand {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.deck-guide__stage p:last-child,
+.deck-guide__hand p:last-child { margin-bottom: 0; }
+.deck-guide__when {
+  margin: 0 0 2px !important;
+  color: var(--accent);
+  font-size: 12px !important;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+.deck-guide__hand { border-left: 3px solid var(--accent); }
