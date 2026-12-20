@@ -4,7 +4,7 @@ import MagicCardItem from './MagicCard';
 import DeckStats from './DeckStats';
 import DeckDiff from './DeckDiff';
 import DeckGuide from './DeckGuide';
-import TurnstileWidget from './TurnstileWidget';
+import TurnstileWidget, { TURNSTILE_ENABLED } from './TurnstileWidget';
 import BudgetField, { parseBudget } from './BudgetField';
 
 // Basics have no cut button: the land count and basic balance decide them.
@@ -172,9 +172,13 @@ export default function DeckResult({
     }
   }
 
+  const waitingForCheck = TURNSTILE_ENABLED && !turnstileToken;
+
   async function handleRevampSubmit(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     /** Submit the inline revamp request and clear the text field only after success. */
     event.preventDefault();
+    // Ctrl+Enter submits the form directly, so the disabled button alone doesn't stop it.
+    if (waitingForCheck || revamping) return;
     const text = changeRequest.trim() || (selectedCuts.length ? CUT_ONLY_REQUEST : '');
     if (!text) return;
     // Only pass the optional arguments that are set, so callers/tests that assert on
@@ -381,11 +385,16 @@ export default function DeckResult({
             <button
               type="submit"
               className="primary"
-              disabled={revamping || (!changeRequest.trim() && !selectedCuts.length)}
+              disabled={revamping || waitingForCheck || (!changeRequest.trim() && !selectedCuts.length)}
             >
               {revamping && <span className="spinner" aria-hidden="true" />}
               {revamping ? 'Revamping…' : `Generate v${deck.version + 1}`}
             </button>
+            {!revamping && waitingForCheck && (
+            <p className="muted turnstile-wait" role="status">
+              Checking you're human…
+            </p>
+          )}
           </form>
         </aside>
       </div>

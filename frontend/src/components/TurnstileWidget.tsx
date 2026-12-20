@@ -12,6 +12,12 @@ declare global {
 
 const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js';
 const SITE_KEY = (import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined) || '';
+/**
+ * True when the site has a Turnstile key: the server then refuses requests without a fresh
+ * token, so forms keep their submit buttons disabled until the widget has issued one (also
+ * for a moment after each submit, while the spent token is replaced).
+ */
+export const TURNSTILE_ENABLED = Boolean(SITE_KEY);
 
 let scriptLoadPromise: Promise<void> | null = null;
 

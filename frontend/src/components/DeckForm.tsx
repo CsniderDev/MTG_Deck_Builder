@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import BudgetField, { parseBudget } from './BudgetField';
 import CommanderAutocomplete from './CommanderAutocomplete';
-import TurnstileWidget from './TurnstileWidget';
+import TurnstileWidget, { TURNSTILE_ENABLED } from './TurnstileWidget';
 import { fetchCommanderCompanionOptions } from '../api';
 import type { BracketLevel, DeckFormMode, DeckFormValues, ExistingDeckFormValues } from '../types';
 
@@ -106,9 +106,12 @@ export default function DeckForm({
   }, [commander]);
 
 
+  const waitingForCheck = TURNSTILE_ENABLED && !turnstileToken;
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>): void {
     /** Package the form values into the correct payload for the active workflow. */
     event.preventDefault();
+    if (waitingForCheck) return;
     if (!commander.trim()) return;
     if (isExistingMode && (!prompt.trim() || !decklistText.trim())) return;
     const commonValues: DeckFormValues = {
@@ -217,11 +220,18 @@ export default function DeckForm({
         <button
           type="submit"
           className="primary"
-          disabled={loading || !commander.trim() || (isExistingMode && (!prompt.trim() || !decklistText.trim()))}
+          disabled={
+            loading || waitingForCheck || !commander.trim() || (isExistingMode && (!prompt.trim() || !decklistText.trim()))
+          }
         >
           {loading && <span className="spinner" aria-hidden="true" />}
           {loading ? (isExistingMode ? 'Updating deck…' : 'Building deck…') : (isExistingMode ? 'Revise decklist' : 'Build deck')}
         </button>
+        {!loading && waitingForCheck && (
+            <p className="muted turnstile-wait" role="status">
+              Checking you're human…
+            </p>
+          )}
       </div>
     </form>
   );

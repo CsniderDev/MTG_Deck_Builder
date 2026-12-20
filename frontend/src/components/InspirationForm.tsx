@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import BudgetField, { parseBudget } from './BudgetField';
 import { BRACKETS } from './DeckForm';
-import TurnstileWidget from './TurnstileWidget';
+import TurnstileWidget, { TURNSTILE_ENABLED } from './TurnstileWidget';
 import { imageUrl } from './MagicCard';
 import type {
   BracketLevel,
@@ -69,6 +69,9 @@ export default function InspirationForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prompt, bracket, budget, suggestions, selected]);
 
+  // Finding commanders spends the token; Build waits the second or two for the next one.
+  const waitingForCheck = TURNSTILE_ENABLED && !turnstileToken;
+
   function spendToken(): string | undefined {
     /** Turnstile tokens work once: use the current one and have the widget issue another. */
     const token = turnstileToken || undefined;
@@ -77,7 +80,7 @@ export default function InspirationForm({
   }
 
   async function findCommanders(different: boolean): Promise<void> {
-    if (!prompt.trim() || suggesting) return;
+    if (!prompt.trim() || suggesting || waitingForCheck) return;
     setSuggesting(true);
     const payload: SuggestCommandersPayload = { prompt: prompt.trim(), bracket };
     const budgetValue = parseBudget(budget);
@@ -102,7 +105,7 @@ export default function InspirationForm({
   }
 
   function handleBuild(): void {
-    if (!selected || !prompt.trim()) return;
+    if (!selected || !prompt.trim() || waitingForCheck) return;
     const values: DeckFormValues = { commander: selected, bracket, prompt: prompt.trim() };
     const budgetValue = parseBudget(budget);
     if (budgetValue !== undefined) values.budget = budgetValue;
@@ -149,7 +152,7 @@ export default function InspirationForm({
         <div className="form-actions field--full">
           {/* No action: the same token can find commanders or build the deck. */}
           <TurnstileWidget onTokenChange={setTurnstileToken} resetKey={turnstileReset} />
-          <button type="submit" className={suggestions.length ? 'secondary' : 'primary'} disabled={busy || !prompt.trim()}>
+          <button type="submit" className={suggestions.length ? 'secondary' : 'primary'} disabled={busy || waitingForCheck || !prompt.trim()}>
             {suggesting && <span className="spinner" aria-hidden="true" />}
             {suggesting ? 'Finding commanders…' : suggestions.length ? 'Find new commanders for this idea' : 'Find commanders'}
           </button>
@@ -163,7 +166,7 @@ export default function InspirationForm({
               <h2>Pick your commander</h2>
               <p className="muted">Each one leads your idea differently. Choose one, then build the deck.</p>
             </div>
-            <button type="button" className="secondary" onClick={() => void findCommanders(true)} disabled={busy}>
+            <button type="button" className="secondary" onClick={() => void findCommanders(true)} disabled={busy || waitingForCheck}>
               Show 5 different commanders
             </button>
           </div>
@@ -194,10 +197,20 @@ export default function InspirationForm({
             })}
           </div>
           <div className="commander-picks__actions">
-            <button type="button" className="primary" onClick={handleBuild} disabled={busy || !selected || !prompt.trim()}>
+            <button
+              type="button"
+              className="primary"
+              onClick={handleBuild}
+              disabled={busy || waitingForCheck || !selected || !prompt.trim()}
+            >
               {loading && <span className="spinner" aria-hidden="true" />}
               {loading ? 'Building deck…' : selected ? `Build deck with ${selected}` : 'Pick a commander to build'}
             </button>
+            {!busy && waitingForCheck && (
+            <p className="muted turnstile-wait" role="status">
+              Checking you're human…
+            </p>
+          )}
           </div>
         </section>
       )}
