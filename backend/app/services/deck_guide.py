@@ -22,6 +22,7 @@ from .deck_roles import (
     VAGUE_WIN_RE,
     card_jobs,
     card_text,
+    chip_damage_only,
     commander_jobs,
     deck_entries,
     finisher_fuels,
@@ -147,9 +148,10 @@ def find_win_conditions(
     for index, card in enumerate(cards):
         data = card.model_dump()
         key = card.name.lower()
-        if key not in reasons and "finisher" not in jobs_of(data):
-            continue
         text = card_text(data)
+        if "finisher" not in jobs_of(data) and (key not in reasons or chip_damage_only(text)):
+            # A card the model named still has to do more than a few points of damage once.
+            continue
         fits, facts = fuel_report(finisher_fuels(text), entries[:index] + entries[index + 1:], colors)
         if not fits:
             unpowered.append(f"{card.name} ({', '.join(facts)})")

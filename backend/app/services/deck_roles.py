@@ -114,18 +114,92 @@ _PROTECTION_RES = [
     re.compile(rf"equipped creature (?:has|gets [^.]*? and has) [\w ,]*?{_PROTECT_KEYWORDS}", re.I),
     re.compile(r"\bphases? out\b", re.I),
 ]
-_FINISHER_RES = [
-    re.compile(
-        r"creatures you control (?:gain [\w ]+ and )?get \+(?:\d+|x)/\+(?:\d+|x)[^.]*until end of turn"
-        r"|until end of turn, creatures you control (?:gain [\w ]+ and )?get \+",
-        re.I,
-    ),
+# What a finisher does. Damage and life loss only count when they can end a 40-life,
+# multiplayer game (see ``_ability_finishes``): Boltwave's 3 damage once does not.
+_OVERRUN_RE = re.compile(
+    r"creatures you control (?:gain [\w ]+ and )?get \+(\d+|x)/\+(?:\d+|x)[^.]*until end of turn"
+    r"|until end of turn, creatures you control (?:gain [\w ]+ and )?get \+(\d+|x)",
+    re.I,
+)
+_ALWAYS_FINISHES_RES = [
     re.compile(r"creatures you control (?:gain|have) double strike", re.I),
     re.compile(r"\badditional combat phase\b", re.I),
-    re.compile(r"\beach opponent loses (?:\d+|x|that much|life equal)", re.I),
-    re.compile(r"deals? [^.]*damage to each opponent", re.I),
-    re.compile(r"\byou win the game\b", re.I),
+    re.compile(r"\byou win the game\b|\beach opponent loses the game\b", re.I),
 ]
+_BURN_RE = re.compile(
+    r"\beach opponent loses (\d+|x|that much|life equal)|deals? ([^.]*?)damage to each opponent", re.I
+)
+# Amounts that grow with the game: X, "equal to the number of...", "that much", "for each".
+_SCALES_RE = re.compile(r"\bx\b|\bequal to\b|\bthat much\b|\bfor each\b|\bthe number of\b|\btwice\b|\bdouble\b", re.I)
+# One hit this big matters at 40 life.
+BIG_FIXED_HIT = 10
+# Smallest fixed +N/+N team pump that counts as an overrun.
+MIN_OVERRUN = 2
+_TRIGGER_RE = re.compile(r"\bwhenever ([^,]+),", re.I)
+# Triggers on the card itself ("whenever you tap this creature", "whenever enchanted
+# creature attacks") fire about once a turn.
+_SELF_TRIGGER_RE = re.compile(r"\b(?:this|enchanted|equipped)\b", re.I)
+# Triggers on events a deck repeats many times a turn: creatures dying or entering,
+# tokens, spells cast.
+_MANY_EVENTS_RE = re.compile(
+    r"\b(?:a|an|another|one or more|each)\b|\byou (?:cast|sacrifice|create|gain|draw|discard|attack)\b",
+    re.I,
+)
+_DIGITS_RE = re.compile(r"\d+")
+
+
+def _ability_finishes(ability: str) -> Optional[re.Match]:
+    """The part of one ability that can end a game, or None.
+
+    Damage or life loss to each opponent counts when the amount scales (X, "equal
+    to", "for each", "that much"), is at least ``BIG_FIXED_HIT``, or is a trigger
+    on events the deck repeats (a creature dying, a token entering, a spell cast) -
+    not a fixed one-shot (Boltwave, Grab the Prize) or a once-a-turn ping (Zhur-Taa
+    Druid tapping itself, Klothys' upkeep trigger).
+    """
+    for regex in _ALWAYS_FINISHES_RES:
+        match = regex.search(ability)
+        if match:
+            return match
+    overrun = _OVERRUN_RE.search(ability)
+    if overrun:
+        amount = (overrun.group(1) or overrun.group(2) or "").lower()
+        if amount == "x" or _SCALES_RE.search(ability) or (amount.isdigit() and int(amount) >= MIN_OVERRUN):
+            return overrun
+    burn = _BURN_RE.search(ability)
+    if not burn:
+        return None
+    # The amount is set in the damage sentence or before it ("Repeat the following X
+    # times. Each opponent loses 3 life"), never after ("You gain life equal to the
+    # damage dealt this way" doesn't make Creeping Bloodsucker's 1 damage scale).
+    sentence_end = ability.find(".", burn.end())
+    if _SCALES_RE.search(ability[: sentence_end if sentence_end >= 0 else len(ability)]):
+        return burn
+    amounts = [int(n) for n in _DIGITS_RE.findall(burn.group(0))]
+    if amounts and max(amounts) >= BIG_FIXED_HIT:
+        return burn
+    trigger = _TRIGGER_RE.search(ability[: burn.start()])
+    if trigger and not _SELF_TRIGGER_RE.search(trigger.group(1)) and _MANY_EVENTS_RE.search(trigger.group(1)):
+        return burn
+    return None
+
+
+def _abilities(oracle_text: Optional[str]) -> list[str]:
+    """Rules text split into abilities (lines; both faces of a double-faced card)."""
+    raw = _REMINDER_RE.sub("", oracle_text or "")
+    return [" ".join(part.split()) for line in raw.split("\n") for part in line.split(" // ") if part.strip()]
+
+
+def chip_damage_only(oracle_text: Optional[str]) -> bool:
+    """Damage or life loss to each opponent that can't end a game (Boltwave, Zhur-Taa Druid)."""
+    return not finishes_games(oracle_text) and any(_BURN_RE.search(a) for a in _abilities(oracle_text))
+
+
+def finishes_games(oracle_text: Optional[str]) -> bool:
+    """Whether any ability can end the game (see ``_ability_finishes``); extra turns count."""
+    return any(_ability_finishes(ability) for ability in _abilities(oracle_text)) or takes_extra_turn(
+        _clean(oracle_text or "")
+    )
 
 
 def _clean(text: str) -> str:
@@ -161,7 +235,7 @@ def card_jobs(oracle_text: Optional[str], type_line: Optional[str] = "") -> set[
         jobs.add("removal")
     if any(regex.search(text) for regex in _PROTECTION_RES):
         jobs.add("protection")
-    if any(regex.search(text) for regex in _FINISHER_RES) or takes_extra_turn(text):
+    if finishes_games(oracle_text):
         jobs.add("finisher")
     return jobs
 
@@ -319,19 +393,28 @@ _SENTENCE_RE = re.compile(r"(?<=[.!])\s+|\n+| // ")
 
 def winning_clause(oracle_text: Optional[str]) -> str:
     """The sentence of a card's rules text that wins or deals the damage ("" if none)."""
-    text = _REMINDER_RE.sub("", oracle_text or "")
-    previous = ""
-    for sentence in _SENTENCE_RE.split(text):
-        # Modal cards list their modes as bullets ("\u2022 Deals 2 damage...").
-        sentence = " ".join(sentence.split()).lstrip("\u2022-\u2014 ").strip()
-        if sentence and (
-            any(regex.search(sentence) for regex in _FINISHER_RES) or takes_extra_turn(sentence)
-        ):
-            # "Otherwise, each opponent loses 1 life." only makes sense after its condition.
-            if previous and re.match(r"(?:otherwise|then|if you do)\b", sentence, re.I):
-                sentence = f"{previous} {sentence}"
-            return sentence if len(sentence) <= 260 else sentence[:257].rstrip() + "..."
-        previous = sentence
+    for ability in _abilities(oracle_text):
+        match = _ability_finishes(ability)
+        if match is None and not takes_extra_turn(ability):
+            continue
+        previous = ""
+        for sentence in _SENTENCE_RE.split(ability):
+            # Modal cards list their modes as bullets ("\u2022 Deals 2 damage...").
+            sentence = sentence.strip().lstrip("\u2022-\u2014 ").strip()
+            hit = (match is not None and match.group(0) in sentence) or (
+                match is None and takes_extra_turn(sentence)
+            )
+            if sentence and hit:
+                # "Otherwise, each opponent loses 1 life." only makes sense after its condition.
+                # Nor does a fixed amount whose scale was set before it ("Repeat the
+                # following process X times. Each opponent loses 3 life...").
+                if previous and (
+                    re.match(r"(?:otherwise|then|if you do)\b", sentence, re.I)
+                    or (_SCALES_RE.search(previous) and not _SCALES_RE.search(sentence))
+                ):
+                    sentence = f"{previous} {sentence}"
+                return sentence if len(sentence) <= 260 else sentence[:257].rstrip() + "..."
+            previous = sentence
     return ""
 
 

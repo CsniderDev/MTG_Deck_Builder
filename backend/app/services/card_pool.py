@@ -49,6 +49,7 @@ from .deck_roles import (
     TARGET_RANGES,
     average_mana_value,
     card_jobs,
+    chip_damage_only,
     curve_cap,
     default_targets,
     finisher_fuels,
@@ -188,7 +189,14 @@ class PoolCard:
         """
         if self._text_jobs is None:
             self._text_jobs = card_jobs(oracle_text(self.data), self.type_line)
-        return set(self._text_jobs) or (self.roles & set(JOB_ROLES))
+        if self._text_jobs:
+            return set(self._text_jobs)
+        fallback = self.roles & set(JOB_ROLES)
+        # The finisher search finds every "each opponent loses"; the text says when it's
+        # only a few points once (see deck_roles.finishes_games).
+        if "finisher" in fallback and chip_damage_only(oracle_text(self.data)):
+            fallback.discard("finisher")
+        return fallback
 
     @property
     def mana_value(self) -> float:

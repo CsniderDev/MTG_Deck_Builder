@@ -450,6 +450,7 @@ def test_win_conditions_need_their_fuel_and_a_concrete_reason():
         _deck_card("Simic Ascendancy", ASCENDANCY),
         _deck_card("Exsanguinate", "Each opponent loses X life.", "Sorcery"),
         _deck_card("Torment", "Each opponent loses 3 life.", "Sorcery"),
+        _deck_card("Boltwave", "Boltwave deals 3 damage to each opponent.", "Sorcery"),
         _deck_card("Saga", "", "Enchantment - Saga", count=14),
     ]
     raw = [
@@ -457,6 +458,7 @@ def test_win_conditions_need_their_fuel_and_a_concrete_reason():
         {"card": "Simic Ascendancy", "how": "Proliferate grows it to an alternate win."},
         {"card": "Exsanguinate", "how": "Overwhelms the table with a massive drain."},
         {"card": 9999, "how": "Unknown pool number."},
+        {"card": "Boltwave", "how": "Burns everyone out."},
         "junk",
     ]
     wins, notes = _win_conditions(raw, pool, deck, colors=3)
@@ -464,8 +466,7 @@ def test_win_conditions_need_their_fuel_and_a_concrete_reason():
         WinCondition(card="Narci, Fable Singer", how="Each finished Saga drains every opponent.", fuel="14 Sagas"),
         # A vague reason is replaced by the card's own rules text.
         WinCondition(card="Exsanguinate", quote="Each opponent loses X life."),
-        WinCondition(card="Torment", quote="Each opponent loses 3 life."),
-    ]
+    ]  # 3 damage once (Torment, Boltwave) doesn't win a 40-life game, even when the model says so
     # Simic Ascendancy has no +1/+1 counter cards to feed it: not called a win condition.
     assert notes == [
         "Not counted as win conditions - the deck doesn't supply what they need: "
@@ -478,11 +479,13 @@ def test_win_condition_text_is_cleaned_up():
     from app.services.deck_guide import find_win_conditions
 
     deck = [
-        _deck_card("Tinybones, Pocket Nuisance", "Each opponent loses 1 life.", "Legendary Creature"),
         _deck_card(
-            "Fiery Confluence",
-            "Choose three. You may choose the same mode more than once.\n\u2022 Fiery Confluence deals 2 damage to each opponent.",
-            "Sorcery",
+            "Tinybones, Pocket Nuisance", "Whenever a player discards a card, each opponent loses 1 life.", "Legendary Creature"
+        ),
+        _deck_card(
+            "Comet Storm",
+            "Choose one or more\n\u2022 Comet Storm deals X damage to each opponent.",
+            "Instant",
         ),
     ]
     reasons = {"tinybones, pocket nuisance": "tinybones, Pocket Nuisance deals direct damage each turn"}
@@ -490,7 +493,36 @@ def test_win_condition_text_is_cleaned_up():
     # The card's name is the heading, so a reason that starts with it reads "It ...".
     assert wins[0].how == "It deals direct damage each turn."
     # Modal bullets are dropped from quoted rules text.
-    assert wins[1].quote == "Fiery Confluence deals 2 damage to each opponent."
+    assert wins[1].quote == "Comet Storm deals X damage to each opponent."
+
+
+def test_only_damage_that_can_end_a_40_life_game_is_a_finisher():
+    from app.services.deck_roles import finishes_games
+
+    chip = [
+        "Boltwave deals 3 damage to each opponent.",
+        "Draw two cards. If the discarded card wasn't a land card, Grab the Prize deals 2 damage to each opponent.",
+        "{T}: Add {G}.\nWhenever you tap Zhur-Taa Druid for mana, it deals 1 damage to each opponent.",
+        "At the beginning of your precombat main phase, exile target card from a graveyard. If it was a land "
+        "card, add {R} or {G}. Otherwise, you gain 2 life and Klothys deals 2 damage to each opponent.",
+        "Choose three. You may choose the same mode more than once.\n\u2022 Fiery Confluence deals 2 damage to each opponent.",
+        "Creatures you control get +1/+0 until end of turn.",
+        "At the beginning of your upkeep, this creature deals 1 damage to each opponent. You gain life equal "
+        "to the damage dealt this way.",
+    ]
+    wins = [
+        "Each opponent loses X life. You gain life equal to the life lost this way.",
+        "{1}{B}{G}, Sacrifice another creature: Each opponent loses life equal to the sacrificed creature's power.",
+        "Whenever Zulaport Cutthroat or another creature you control dies, each opponent loses 1 life.",
+        "Whenever a creature you control enters, Impact Tremors deals 1 damage to each opponent.",
+        "Whenever you cast an instant or sorcery spell, Guttersnipe deals 2 damage to each opponent.",
+        "Whenever enchanted creature is dealt damage, it deals that much damage to each opponent.",
+        "Each opponent loses 10 life.",
+        "Creatures you control get +3/+3 and gain trample until end of turn.",
+        "If X is greater than or equal to the number of cards in your library, you win the game.",
+    ]
+    assert [text for text in chip if finishes_games(text)] == []
+    assert [text for text in wins if not finishes_games(text)] == []
 
 
 def test_vague_game_plan_gets_the_real_win():
@@ -554,3 +586,23 @@ def test_winning_clause_keeps_the_condition_an_otherwise_clause_depends_on():
         "Whenever a creature token you control leaves the battlefield, draw a card if it was "
         "attacking. Otherwise, each opponent loses 1 life."
     )
+
+
+def test_finisher_search_tag_does_not_make_chip_damage_a_finisher():
+    from app.services.card_pool import PoolCard
+
+    boltwave = PoolCard(
+        id=1, data={"name": "Boltwave", "oracle_text": "Boltwave deals 3 damage to each opponent.", "type_line": "Sorcery"}
+    )
+    boltwave.roles.add("finisher")
+    assert "finisher" not in boltwave.jobs
+
+
+def test_winning_clause_keeps_the_sentence_that_sets_the_amount():
+    from app.services.deck_roles import winning_clause
+
+    text = (
+        "Repeat the following process X times. Each opponent loses 3 life unless that player "
+        "sacrifices a nonland permanent of their choice or discards a card."
+    )
+    assert winning_clause(text) == text

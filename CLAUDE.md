@@ -245,6 +245,14 @@ filler. Builds and revisions end with a "Deck roles: ..." note (counts, double-d
 average mana value, roles below target). Revisions send each current card's `roles` and the deck's
 role counts and ask that a cut card be replaced by one doing the same job.
 
+**A finisher has to be able to end a 40-life game** (`deck_roles.finishes_games`, per ability): alternate
+wins, extra combats, team double strike, overruns of +2 or more (or X), and damage/life loss to each opponent
+only when the amount scales (X, "equal to", "for each", "that much" - in or before the damage sentence), is
+`BIG_FIXED_HIT` (10)+, or is a trigger on repeated events ("whenever a creature dies / enters / you cast...";
+not "this"/enchanted/equipped, not "at the beginning of"). Boltwave, Grab the Prize, Fiery Confluence, Zhur-Taa
+Druid and Klothys are `chip_damage_only`: never win conditions, even when the model names them, and the
+finisher role search's tag doesn't make them finishers (`PoolCard.jobs`).
+
 **Finishers must fit the deck, and every win condition has a checked reason.** `deck_roles.finisher_fuels`
 reads what a finisher runs on (`Fuel`: a wide board of creatures and creature-token makers, sacrifice outlets,
 Sagas, +1/+1 counter sources, life gain, instants/sorceries, enchantments, artifacts, or few colors for a devotion
