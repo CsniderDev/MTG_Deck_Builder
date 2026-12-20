@@ -78,7 +78,8 @@ A `dev: run all` task launches both servers in parallel terminals (Ctrl+Shift+P 
 React + TS (Vite, 5173)              FastAPI (uvicorn, 8000)
   App.tsx                              app/main.py routes
    +- workflow switch: build vs         +- /api/health
-   |  existing-decklist                 +- /api/decks/build
+   |  existing-decklist vs inspiration  +- /api/decks/build
+   +- InspirationForm                   +- /api/commanders/suggest
    +- DeckForm                          +- /api/decks/revamp
    |   +- CommanderAutocomplete         +- /api/cards/autocomplete
    +- DeckResult                        +- /api/cards/commander-options
@@ -102,6 +103,22 @@ React + TS (Vite, 5173)              FastAPI (uvicorn, 8000)
   `_decklist_signature`). This endpoint is reused by the frontend's "start from existing decklist" workflow
   (`App.tsx` → `handleExistingDeckAction`), which parses a pasted plain-text decklist into `MagicCard[]` and
   calls `revamp` with `previous_version: 0`.
+
+### Starting from an idea (no commander)
+
+The third tab, "Start from inspiration" (`InspirationForm.tsx`, workflow `'inspiration'`), takes an idea,
+bracket and budget and calls **`POST /api/commanders/suggest`** (same guards and rate limits as build; the
+Turnstile widget has no action). `DeckBuilder.suggest_commanders`:
+1. `LLMService.suggest_commanders` names `SUGGEST_COUNT` (5) + `SUGGEST_EXTRA` commanders from memory (varied
+   colors, a less obvious pick, no partner/background pairs, an `exclude` list for "Show 5 different");
+2. every name is checked through `get_collection`: real, able to lead (`_can_lead`: legendary creature or "can
+   be your commander"), not banned or excluded, at most `SUGGEST_MAX_BUDGET_SHARE` of the budget; up to
+   `SUGGEST_SPARES` extra valid picks are kept, and a second call fills a shortfall (or a malformed reply);
+3. `_ground_reasons` (`LLMService.ground_commander_reasons`) rewrites each reason from the card's real rules
+   text - the first call misremembers abilities (upkeep vs end step, a tribal clause that isn't there) - and
+   drops picks it marks `fits: false` (fewer than five beats a reason that says it doesn't fit).
+Answers are cached like builds. Picking one and pressing "Build deck with X" calls the normal build with
+the idea as the concept. The draft (idea, bracket, budget, suggestions, pick) persists as `inspiration`.
 
 ### Backend service modules (`backend/app/services/`)
 

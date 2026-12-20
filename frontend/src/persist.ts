@@ -1,4 +1,11 @@
-import type { DeckFormMode, DeckFormValues, DeckResponse, ExistingDeckFormValues, MagicCard } from './types';
+import type {
+  DeckFormMode,
+  DeckFormValues,
+  DeckResponse,
+  ExistingDeckFormValues,
+  InspirationDraft,
+  MagicCard,
+} from './types';
 
 /**
  * The app's working state, saved in this browser so a refresh or a closed tab doesn't
@@ -14,6 +21,8 @@ export interface SavedState {
   workflow: DeckFormMode;
   buildForm: Partial<ExistingDeckFormValues> | null;
   existingForm: Partial<ExistingDeckFormValues> | null;
+  /** The inspiration tab: the idea, bracket, budget, suggested commanders and the pick. */
+  inspiration: InspirationDraft | null;
   session: SavedSession | null;
   deck: DeckResponse | null;
   previousLibrary: MagicCard[] | null;
@@ -30,6 +39,7 @@ export const EMPTY_STATE: SavedState = {
   workflow: 'build',
   buildForm: null,
   existingForm: null,
+  inspiration: null,
   session: null,
   deck: null,
   previousLibrary: null,
@@ -54,9 +64,13 @@ export function loadSavedState(): SavedState {
     if (!parsed || typeof parsed !== 'object') return EMPTY_STATE;
     const deck = parsed.deck && Array.isArray(parsed.deck.decklist) ? parsed.deck : null;
     return {
-      workflow: parsed.workflow === 'existing' ? 'existing' : 'build',
+      workflow: parsed.workflow === 'existing' || parsed.workflow === 'inspiration' ? parsed.workflow : 'build',
       buildForm: parsed.buildForm ?? null,
       existingForm: parsed.existingForm ?? null,
+      inspiration:
+        parsed.inspiration && typeof parsed.inspiration.prompt === 'string'
+          ? { ...parsed.inspiration, suggestions: Array.isArray(parsed.inspiration.suggestions) ? parsed.inspiration.suggestions : [] }
+          : null,
       session: deck ? parsed.session ?? null : null,
       deck,
       previousLibrary: deck && Array.isArray(parsed.previousLibrary) ? parsed.previousLibrary : null,

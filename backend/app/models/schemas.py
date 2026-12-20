@@ -47,6 +47,29 @@ class DeckSubstitution(BaseModel):
     explanation: str = ""
 
 
+class SuggestCommandersRequest(BaseModel):
+    """A deck idea without a commander: the server suggests commanders that fit it."""
+
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    bracket: BracketLevel = 2
+    # The whole deck's budget (USD); commanders that alone cost too much are skipped.
+    budget: Optional[float] = Field(default=None, gt=0, le=100000)
+    # Commanders already shown, for "show me different ones".
+    exclude: list[str] = Field(default_factory=list, max_length=40)
+    banned_list: list[str] = Field(default_factory=list, max_length=500)
+    turnstile_token: Optional[str] = Field(default=None, max_length=4000)
+
+
+class CommanderSuggestion(BaseModel):
+    card: MagicCard
+    # Why this commander fits the idea, from the model.
+    reason: str = ""
+
+
+class SuggestCommandersResponse(BaseModel):
+    suggestions: list[CommanderSuggestion]
+
+
 class BuildDeckRequest(BaseModel):
     commander: str = Field(..., min_length=1, max_length=200)
     secondary_commander: Optional[str] = Field(default=None, max_length=200)

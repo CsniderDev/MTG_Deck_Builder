@@ -326,3 +326,10 @@ async def test_work_finishes_while_the_client_stays_connected():
         return "deck"
 
     assert await _run_while_connected(_HereRequest(), quick_build()) == "deck"
+
+
+def test_suggest_commanders_route_needs_the_llm(client):
+    response = client.post("/api/commanders/suggest", json={"prompt": "goblin tokens", "bracket": 2})
+    assert response.status_code == 400
+    assert "needs the LLM" in response.json()["detail"]
+    assert client.post("/api/commanders/suggest", json={"prompt": ""}).status_code == 422

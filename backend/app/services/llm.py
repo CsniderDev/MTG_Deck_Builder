@@ -504,6 +504,74 @@ class LLMService:
         )
         return await self._generate_json(prompt, research=True)
 
+    async def suggest_commanders(
+        self,
+        idea: str,
+        bracket: int,
+        bracket_description: str,
+        count: int,
+        budget: Optional[float] = None,
+        exclude: Iterable[str] = (),
+    ) -> Optional[dict[str, Any]]:
+        """Commanders for a deck idea that names none: ``count`` names with a reason each.
+
+        The server checks every name on Scryfall (real, legal, able to be a commander), so
+        the model is asked for a few more than it needs.
+        """
+        if self._provider is None:
+            return None
+        skip = [name for name in exclude if name]
+        prompt = (
+            "You are a Magic: The Gathering Commander expert. A player describes the deck they "
+            "want but hasn't picked a commander. Suggest commanders whose OWN abilities make the "
+            "idea work.\n\n"
+            f"Idea: {idea}\n"
+            f"Bracket {bracket}: {bracket_description}\n"
+            + (
+                f"Budget: ${budget:.0f} for the whole deck - skip commanders that cost a large share of it.\n"
+                if budget
+                else ""
+            )
+            + (f"Already suggested (don't repeat): {', '.join(skip)}\n" if skip else "")
+            + "\nRespond ONLY with a JSON object:\n"
+            '{"commanders": [{"name": "<exact English card name>", "reason": "<1-2 sentences: '
+            "which of its abilities carry the idea and how the deck would use them>\"}]}\n"
+            "Rules:\n"
+            f"- Exactly {count} different commanders, best fit first: legendary creatures or cards "
+            "that say they can be your commander. No pair that needs a partner or background to work.\n"
+            "- Vary them: different colors and different takes on the idea, including at least one "
+            "less obvious pick and recent cards (newer sets) when they fit.\n"
+            "- A reason names the commander's actual abilities - no vague praise (overwhelm, "
+            "powerful, synergy).\n"
+        )
+        return await self._generate_json(prompt)
+
+    async def ground_commander_reasons(
+        self, idea: str, commanders: list[tuple[str, str]]
+    ) -> Optional[dict[str, Any]]:
+        """Rewrites suggestion reasons from each commander's real rules text.
+
+        ``suggest_commanders`` names cards from memory and often misremembers their abilities
+        (an end-step trigger called upkeep, a tribal clause that isn't there); this call sees
+        the Scryfall text. ``commanders`` is (name, rules text) pairs.
+        """
+        if self._provider is None or not commanders:
+            return None
+        cards = "\n\n".join(f"{name}\n{text.strip() or '(no rules text)'}" for name, text in commanders)
+        prompt = (
+            "A Magic: The Gathering Commander player wants this deck but has no commander yet.\n"
+            f"Idea: {idea}\n\n"
+            "For each commander below, write 1-2 sentences on how ITS rules text (given) carries "
+            "the idea. Use only what the text says - no abilities, triggers, timings or creature "
+            "types it doesn't state - no vague praise (overwhelm, powerful, synergy), and no "
+            "closing sentence that just says it fits. Set "
+            '"fits" to false when the text does little for the idea.\n\n'
+            f"{cards}\n\n"
+            'Respond ONLY with a JSON object: {"reasons": [{"name": "<name as given>", '
+            '"reason": "<1-2 sentences>", "fits": true}]}\n'
+        )
+        return await self._generate_json(prompt)
+
     async def write_guide(
         self,
         commander: dict[str, Any],

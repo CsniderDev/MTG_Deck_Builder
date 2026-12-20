@@ -893,3 +893,75 @@ button.secondary:hover:not(:disabled) { background: var(--panel-3); }
   border-bottom: 1px dotted rgba(122, 162, 255, 0.6);
 }
 .card-mention:hover, .card-mention:focus-visible { background: rgba(122, 162, 255, 0.28); outline: none; }
+/* ---- Inspiration: suggested commanders ------------------------------------- */
+.commander-picks { padding: 22px; margin: -6px 0 20px; }
+.commander-picks__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.commander-picks__header h2 { margin: 0 0 4px; font-size: 19px; }
+.commander-picks__header .muted { margin: 0; font-size: 14px; }
+.commander-picks__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr));
+  gap: 14px;
+}
+.commander-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+  padding: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+.commander-pick:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+.commander-pick--selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.commander-pick__art { width: 100%; border-radius: 4.75%; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4); display: block; }
+.commander-pick__body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.commander-pick__name { font-weight: 700; font-size: 15px; line-height: 1.3; }
+.commander-pick--selected .commander-pick__name { color: var(--accent); }
+.commander-pick__meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.commander-pick__price { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.commander-pick__reason { color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+.commander-picks__actions { display: flex; justify-content: flex-end; margin-top: 18px; }
+
+.color-identity { display: inline-flex; gap: 3px; }
+.mana-pip {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  color: #14161c;
+  border: 1px solid rgba(0, 0, 0, 0.35);
+}
+.mana-pip--W { background: #f8f1d0; }
+.mana-pip--U { background: #a9d3f2; }
+.mana-pip--B { background: #b8aca6; }
+.mana-pip--R { background: #f2a58c; }
+.mana-pip--G { background: #9fd3a8; }
+.mana-pip--C { background: #cfcdca; }
+
+@media (max-width: 640px) {
+  .commander-picks { padding: 16px; }
+  .commander-picks__grid { grid-template-columns: 1fr; }
+  /* One per row: art beside the text keeps five picks from filling five screens. */
+  .commander-pick { flex-direction: row; align-items: flex-start; }
+  .commander-pick__art { width: 96px; flex: none; }
+  .commander-picks__actions button { width: 100%; }
+  .workflow-switch { flex-wrap: wrap; }
+}

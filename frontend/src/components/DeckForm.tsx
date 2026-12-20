@@ -11,7 +11,7 @@ interface BracketOption {
 }
 
 // Commander Brackets as of the December 14, 2026 update (the server holds the full rules).
-const BRACKETS: ReadonlyArray<BracketOption> = [
+export const BRACKETS: ReadonlyArray<BracketOption> = [
   { value: 1, label: '1 - Exhibition (theme over power, no Game Changers)' },
   { value: 2, label: '2 - Battlecruiser (casual, no Game Changers)' },
   { value: 3, label: '3 - Clash (up to 3 Game Changers, no fast mana or 2-card combos)' },

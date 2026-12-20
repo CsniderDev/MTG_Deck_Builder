@@ -8,7 +8,7 @@ export type BracketLevel = 1 | 2 | 3 | 4 | 5;
 
 export type DeckSource = 'llm' | 'heuristic';
 
-export type DeckFormMode = 'build' | 'existing';
+export type DeckFormMode = 'build' | 'existing' | 'inspiration';
 
 export interface DeckResponse {
   version: number;
@@ -108,6 +108,38 @@ export interface RevampDeckPayload extends Omit<BuildDeckPayload, 'budget'> {
   /** Cards picked to cut in the deck view; the server cuts them like "cut X". */
   selected_cuts?: string[];
   plan?: DeckPlan | null;
+}
+
+/** A deck idea without a commander: the server suggests five commanders for it. */
+export interface SuggestCommandersPayload {
+  prompt: string;
+  bracket: BracketLevel;
+  /** The whole deck's budget; commanders costing a large share of it are skipped. */
+  budget?: number;
+  /** Commanders already shown ("show different ones"). */
+  exclude?: string[];
+  banned_list?: string[];
+  turnstile_token?: string;
+}
+
+export interface CommanderSuggestion {
+  card: MagicCard;
+  /** Why this commander fits the idea. */
+  reason: string;
+}
+
+export interface SuggestCommandersResponse {
+  suggestions: CommanderSuggestion[];
+}
+
+/** The inspiration tab's state, saved across a refresh. */
+export interface InspirationDraft {
+  prompt: string;
+  bracket: BracketLevel;
+  budget: string;
+  suggestions: CommanderSuggestion[];
+  /** The picked commander's name. */
+  selected: string | null;
 }
 
 export interface HealthStatus {

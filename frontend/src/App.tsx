@@ -2,16 +2,20 @@ import React, { useEffect, useRef, useState } from 'react';
 import AccessCodeField from './components/AccessCodeField';
 import DeckForm from './components/DeckForm';
 import DeckResult from './components/DeckResult';
-import { buildDeck, fetchHealth, revampDeck, fetchBannedListAndGamechangers } from './api';
+import InspirationForm from './components/InspirationForm';
+import { buildDeck, fetchHealth, revampDeck, fetchBannedListAndGamechangers, suggestCommanders } from './api';
 import { loadSavedState, saveState, type SavedSession } from './persist';
 import type {
+  CommanderSuggestion,
   DeckFormMode,
   DeckFormValues,
   DeckSubstitution,
   DeckResponse,
   ExistingDeckFormValues,
   HealthStatus,
+  InspirationDraft,
   MagicCard,
+  SuggestCommandersPayload,
 } from './types';
 
 // Version details pasted decklists put after a card name, e.g. ManaBox's
@@ -196,6 +200,7 @@ export default function App(): React.ReactElement {
     build: saved.buildForm,
     existing: saved.existingForm,
   });
+  const inspirationDraft = useRef<InspirationDraft | null>(saved.inspiration);
   const changeRequestDraft = useRef<string>(saved.changeRequest);
   const revampBudgetDraft = useRef<string>(saved.revampBudget);
   const selectedCutsDraft = useRef<string[]>(saved.selectedCuts);
@@ -234,6 +239,7 @@ export default function App(): React.ReactElement {
       workflow: current.workflow,
       buildForm: drafts.current.build,
       existingForm: drafts.current.existing,
+      inspiration: inspirationDraft.current,
       session: current.session,
       deck: current.newDeck,
       previousLibrary: current.previousLibraryForCurrentDeck,
@@ -264,8 +270,29 @@ export default function App(): React.ReactElement {
   }
 
   function handleDraftChange(mode: DeckFormMode, values: Partial<ExistingDeckFormValues>): void {
+    if (mode === 'inspiration') return;
     drafts.current[mode] = values;
     persist();
+  }
+
+  function handleInspirationDraft(draft: InspirationDraft): void {
+    inspirationDraft.current = draft;
+    persist();
+  }
+
+  async function handleSuggest(payload: SuggestCommandersPayload): Promise<CommanderSuggestion[] | null> {
+    /** Five commanders for an idea; null (with the error shown) when the request fails. */
+    setError('');
+    const controller = startRequest();
+    try {
+      const result = await suggestCommanders({ ...payload, banned_list: rulesLists.banned_list }, { signal: controller.signal });
+      return result.suggestions;
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      finishRequest(controller);
+    }
   }
 
   function handleChangeRequestDraft(text: string): void {
@@ -287,7 +314,7 @@ export default function App(): React.ReactElement {
     /** Show the other form with whatever was last typed into it. */
     if (mode === workflow) return;
     if (mode === 'build') setBuildFormState(drafts.current.build);
-    else setExistingFormState(drafts.current.existing);
+    else if (mode === 'existing') setExistingFormState(drafts.current.existing);
     setWorkflow(mode);
   }
 
@@ -464,14 +491,33 @@ export default function App(): React.ReactElement {
           >
             Start from existing decklist
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workflow === 'inspiration'}
+            className={workflow === 'inspiration' ? 'workflow-switch__button workflow-switch__button--active' : 'workflow-switch__button'}
+            onClick={() => switchWorkflow('inspiration')}
+          >
+            Start from inspiration
+          </button>
         </div>
-        <DeckForm
-          mode={workflow}
-          onSubmit={handleFormSubmit}
-          loading={loading}
-          initial={workflow === 'build' ? buildFormState : existingFormState}
-          onDraftChange={handleDraftChange}
-        />
+        {workflow === 'inspiration' ? (
+          <InspirationForm
+            initial={inspirationDraft.current}
+            onDraftChange={handleInspirationDraft}
+            onSuggest={handleSuggest}
+            onBuild={(values) => void handleBuild(values)}
+            loading={loading}
+          />
+        ) : (
+          <DeckForm
+            mode={workflow}
+            onSubmit={handleFormSubmit}
+            loading={loading}
+            initial={workflow === 'build' ? buildFormState : existingFormState}
+            onDraftChange={handleDraftChange}
+          />
+        )}
         {error && <div className="error">{error}</div>}
         {newDeck && (
           <DeckResult

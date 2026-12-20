@@ -32,6 +32,8 @@ from .models.schemas import (
     DeckResponse,
     GamechangersResponse,
     RevampDeckRequest,
+    SuggestCommandersRequest,
+    SuggestCommandersResponse,
 )
 from .services.deck_builder import DeckBuilder, DeckBuilderError
 from .services.edhrec import EDHRecClient
@@ -217,7 +219,7 @@ async def _guarded_llm_work(
     request: Request,
     turnstile_token: Optional[str],
     action: str,
-    work: Callable[[Any], Awaitable[DeckResponse]],
+    work: Callable[[Any], Awaitable[Any]],
     payload: Any,
 ) -> Any:
     """Run a build/revision only after every guard passes (see app/guards.py).
@@ -264,6 +266,16 @@ async def build_deck(request: Request, payload: BuildDeckRequest) -> DeckRespons
 async def revamp_deck(request: Request, payload: RevampDeckRequest) -> DeckResponse:
     """Revise an existing decklist according to the user's requested changes."""
     return await _guarded_llm_work(request, payload.turnstile_token, "revamp", lambda p: app.state.builder.revamp(p), payload)
+
+
+@app.post("/api/commanders/suggest", response_model=SuggestCommandersResponse)
+@limiter.limit(_BUILD_MINUTE_LIMIT)
+@limiter.limit(_BUILD_DAILY_LIMIT)
+async def suggest_commanders(request: Request, payload: SuggestCommandersRequest) -> SuggestCommandersResponse:
+    """Suggest five commanders for a deck idea that doesn't name one (one LLM call, two at most)."""
+    return await _guarded_llm_work(
+        request, payload.turnstile_token, "suggest", lambda p: app.state.builder.suggest_commanders(p), payload
+    )
 
 
 @app.get("/api/cards/autocomplete", response_model=AutocompleteResponse)

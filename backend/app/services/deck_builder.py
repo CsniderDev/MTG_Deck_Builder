@@ -28,7 +28,10 @@ from ..models.schemas import (
     DeckResponse,
     DeckSubstitution,
     MagicCard,
+    CommanderSuggestion,
     RevampDeckRequest,
+    SuggestCommandersRequest,
+    SuggestCommandersResponse,
     WinCondition,
 )
 from .budget import (
@@ -295,6 +298,116 @@ class DeckBuilder:
             "plan": request.plan.model_dump() if request.plan else None,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    async def suggest_commanders(self, request: SuggestCommandersRequest) -> SuggestCommandersResponse:
+        """Five commanders for a deck idea, each checked on Scryfall.
+
+        The model proposes more than needed; a name counts when Scryfall knows it, it can be a
+        commander, it isn't banned, it wasn't shown already and (with a budget) it costs no more
+        than ``SUGGEST_MAX_BUDGET_SHARE`` of the budget. One more call fills any shortfall.
+        Up to ``SUGGEST_SPARES`` extra valid picks are kept so that ``_ground_reasons`` can drop
+        commanders whose real text doesn't fit the idea.
+        """
+        if not self._llm.enabled:
+            raise DeckBuilderError("Finding commanders for an idea needs the LLM, which isn't configured.")
+        cache_key = "suggest:" + hashlib.sha256(
+            json.dumps(
+                {
+                    "prompt": request.prompt.strip(),
+                    "bracket": request.bracket,
+                    "budget": request.budget,
+                    "exclude": sorted(name.strip().lower() for name in request.exclude),
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
+        banned = {name.strip().lower() for name in request.banned_list}
+        rejected = {name.strip().lower() for name in request.exclude}
+        found: list[CommanderSuggestion] = []
+        keep = SUGGEST_COUNT + SUGGEST_SPARES
+        for attempt in range(2):
+            wanted = SUGGEST_COUNT - len(found)
+            if wanted <= 0:
+                break
+            raw = await self._llm.suggest_commanders(
+                idea=request.prompt,
+                bracket=request.bracket,
+                bracket_description=BRACKET_DESCRIPTIONS[request.bracket],
+                count=wanted + SUGGEST_EXTRA,
+                budget=request.budget,
+                exclude=[*request.exclude, *(s.card.name for s in found)],
+            )
+            if raw is None:
+                if found:
+                    break
+                if attempt == 0:
+                    continue  # a cut-off or malformed reply: ask once more
+                reason = getattr(self._llm, "last_failure_reason", None) or "no response"
+                raise DeckBuilderError(f"Couldn't get commander ideas ({reason}). Please try again.")
+            entries = [
+                entry for entry in (raw.get("commanders") or []) if isinstance(entry, dict) and entry.get("name")
+            ]
+            names = [str(entry["name"]).strip() for entry in entries]
+            reasons = {name.lower(): " ".join(str(entry.get("reason") or "").split())[:400] for name, entry in zip(names, entries)}
+            cards = await self._scryfall.get_collection(names) if names else []
+            by_name: dict[str, dict[str, Any]] = {}
+            for card in cards:
+                for key in {str(card.get("name") or "").lower(), str(card.get("name") or "").split(" // ")[0].lower()}:
+                    by_name.setdefault(key, card)
+            for name in names:
+                card = by_name.get(name.lower()) or by_name.get(name.split(" // ")[0].lower())
+                if card is None or not _can_lead(card):
+                    continue
+                key = str(card.get("name") or "").lower()
+                if key in rejected or key in banned or any(s.card.name.lower() == key for s in found):
+                    continue
+                price = price_of(_to_card(card))
+                if request.budget and price is not None and price > request.budget * SUGGEST_MAX_BUDGET_SHARE:
+                    continue
+                found.append(CommanderSuggestion(card=_to_card(card), reason=reasons.get(name.lower(), "")))
+                if len(found) == keep:
+                    break
+        if not found:
+            raise DeckBuilderError("Couldn't find commanders for that idea. Try describing it differently.")
+        found = await self._ground_reasons(request.prompt, found)
+        response = SuggestCommandersResponse(suggestions=found[:SUGGEST_COUNT])
+        self._cache_set(cache_key, response)  # type: ignore[arg-type]
+        return response
+
+    async def _ground_reasons(self, idea: str, found: list[CommanderSuggestion]) -> list[CommanderSuggestion]:
+        """Rewrites each suggestion's reason from the card's rules text and drops misfits.
+
+        The first call names commanders from memory and gets abilities wrong; a failed or
+        partial answer keeps the original reason for the cards it misses. A commander the
+        grounded answer says doesn't fit is dropped - four good picks beat a fifth whose reason
+        says it doesn't fit - unless every pick is a misfit.
+        """
+        def rules(card: MagicCard) -> str:
+            if card.oracle_text:
+                return card.oracle_text
+            return " // ".join(face.oracle_text or "" for face in card.card_faces or [])
+
+        raw = await self._llm.ground_commander_reasons(idea, [(s.card.name, rules(s.card)) for s in found])
+        if not raw:
+            return found
+        entries = {
+            str(entry.get("name") or "").strip().lower(): entry
+            for entry in raw.get("reasons") or []
+            if isinstance(entry, dict)
+        }
+        misfits: list[CommanderSuggestion] = []
+        for suggestion in found:
+            entry = entries.get(suggestion.card.name.lower()) or {}
+            reason = " ".join(str(entry.get("reason") or "").split())[:400]
+            if reason:
+                suggestion.reason = reason
+            if entry.get("fits") is False:
+                misfits.append(suggestion)
+        kept = [s for s in found if s not in misfits]
+        return kept or found
 
     async def build(self, request: BuildDeckRequest) -> DeckResponse:
         """Build a new deck: plan (LLM), gather a validated card pool, pick (LLM), assemble.
@@ -1669,6 +1782,28 @@ def _exploration_note(pool: CardPool, decklist: list[MagicCard]) -> list[str]:
     if researched := listing("researched"):
         parts.append(describe(researched, "card(s) found by web research"))
     return [f"Beyond the usual staples: {'; '.join(parts)}."] if parts else []
+
+
+# Commander suggestions for an idea: how many are shown, how many extra the model is
+# asked for (some names fail the Scryfall check), and the most a commander may cost
+# as a share of the deck's budget.
+SUGGEST_COUNT = 5
+SUGGEST_EXTRA = 3
+SUGGEST_SPARES = 2
+SUGGEST_MAX_BUDGET_SHARE = 0.25
+
+
+def _can_lead(card: dict[str, Any]) -> bool:
+    """A card that can be a commander and isn't banned (same rule as ``resolve_commander``)."""
+    if (card.get("legalities") or {}).get("commander") == "banned":
+        return False
+    type_line = str(card.get("type_line") or "").lower()
+    oracle = str(card.get("oracle_text") or "").lower()
+    if not oracle and card.get("card_faces"):
+        oracle = str((card["card_faces"][0] or {}).get("oracle_text") or "").lower()
+        type_line = type_line or str((card["card_faces"][0] or {}).get("type_line") or "").lower()
+    front = type_line.split("//")[0]
+    return ("legendary" in front and "creature" in front) or "can be your commander" in oracle
 
 
 def _win_conditions(

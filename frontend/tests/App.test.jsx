@@ -371,4 +371,85 @@ describe('App', () => {
       { name: 'Mountain', count: 12 },
     ]);
   });
+  it('finds commanders for an idea, then builds the picked one with the idea as the concept', async () => {
+    const suggestion = (name, reason) => ({
+      card: { name, count: 1, category: 'Commander', color_identity: ['B', 'R'], price: '2.50' },
+      reason,
+    });
+    const first = ['Krenko, Mob Boss', 'Edgar Markov', 'Teysa Karlov', 'Meren of Clan Nel Toth', 'Elas il-Kor'];
+    const second = ['Korvold, Fae-Cursed King', 'Prossh, Skyraider of Kher', 'Chainer, Nightmare Adept', 'Kardur', 'Anje'];
+    let suggestCalls = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      routedFetch([
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
+        ['/api/commanders/suggest', () => {
+          suggestCalls += 1;
+          const names = suggestCalls === 1 ? first : second;
+          return jsonResponse({ suggestions: names.map((n) => suggestion(n, `${n} drains.`)) });
+        }],
+        ['/api/decks/build', () => jsonResponse(makeDeckPayload(1, 'Korvold, Fae-Cursed King'))],
+      ]),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText(/with gemini guidance/i);
+
+    await user.click(screen.getByRole('tab', { name: /start from inspiration/i }));
+    expect(screen.queryByLabelText(/^commander$/i)).not.toBeInTheDocument(); // no commander box
+    await user.type(screen.getByLabelText(/what should your deck do/i), 'sacrifice creatures to drain the table');
+    await user.type(screen.getByLabelText(/^budget$/i), '150');
+    await user.click(screen.getByRole('button', { name: /^find commanders$/i }));
+
+    const picks = await screen.findAllByRole('radio');
+    expect(picks.map((p) => p.querySelector('.commander-pick__name').textContent)).toEqual(first);
+    expect(screen.getByText('Krenko, Mob Boss drains.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /pick a commander to build/i })).toBeDisabled();
+
+    // "Show 5 different" excludes the ones shown.
+    await user.click(screen.getByRole('button', { name: /show 5 different commanders/i }));
+    await screen.findByText('Korvold, Fae-Cursed King drains.');
+    const suggestBodies = fetchSpy.mock.calls
+      .filter((call) => call[0] === '/api/commanders/suggest')
+      .map((call) => JSON.parse(call[1].body));
+    expect(suggestBodies[0]).toMatchObject({ prompt: 'sacrifice creatures to drain the table', bracket: 2, budget: 150 });
+    expect(suggestBodies[0]).not.toHaveProperty('exclude');
+    expect(suggestBodies[1].exclude).toEqual(first);
+
+    await user.click(screen.getByRole('radio', { name: /Korvold, Fae-Cursed King/ }));
+    expect(screen.getByRole('radio', { name: /Korvold, Fae-Cursed King/ })).toHaveAttribute('aria-checked', 'true');
+    await user.click(screen.getByRole('button', { name: 'Build deck with Korvold, Fae-Cursed King' }));
+
+    expect(await screen.findByRole('heading', { name: /Korvold, Fae-Cursed King/ })).toBeInTheDocument();
+    const buildBody = JSON.parse(fetchSpy.mock.calls.find((call) => call[0] === '/api/decks/build')[1].body);
+    expect(buildBody).toMatchObject({
+      commander: 'Korvold, Fae-Cursed King',
+      prompt: 'sacrifice creatures to drain the table',
+      bracket: 2,
+      budget: 150,
+    });
+  });
+
+  it('keeps the idea and suggested commanders across a refresh', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      routedFetch([
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true })],
+        ['/api/commanders/suggest', () => jsonResponse({
+          suggestions: [{ card: { name: 'Krenko, Mob Boss', count: 1, category: 'Commander' }, reason: 'Goblins.' }],
+        })],
+      ]),
+    );
+    const user = userEvent.setup();
+    const { unmount } = render(<App />);
+    await user.click(screen.getByRole('tab', { name: /start from inspiration/i }));
+    await user.type(screen.getByLabelText(/what should your deck do/i), 'goblins');
+    await user.click(screen.getByRole('button', { name: /^find commanders$/i }));
+    await user.click(await screen.findByRole('radio', { name: /Krenko/ }));
+    unmount();
+
+    render(<App />);
+    expect(screen.getByRole('tab', { name: /start from inspiration/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText(/what should your deck do/i)).toHaveValue('goblins');
+    expect(screen.getByRole('radio', { name: /Krenko/ })).toHaveAttribute('aria-checked', 'true');
+  });
 });

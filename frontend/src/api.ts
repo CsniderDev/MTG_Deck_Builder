@@ -7,6 +7,8 @@ import type {
   GamechangersResponse,
   HealthStatus,
   RevampDeckPayload,
+  SuggestCommandersPayload,
+  SuggestCommandersResponse,
 } from './types';
 
 // Base URL of the FastAPI backend. Empty in local dev (Vite proxies /api to localhost:8000);
@@ -80,6 +82,14 @@ export function buildDeck(payload: BuildDeckPayload, { signal }: RequestOptions 
 export function revampDeck(payload: RevampDeckPayload, { signal }: RequestOptions = {}): Promise<DeckResponse> {
   /** Request a revision of an existing decklist from the backend. */
   return postJson<DeckResponse>('/api/decks/revamp', payload, signal);
+}
+
+export function suggestCommanders(
+  payload: SuggestCommandersPayload,
+  { signal }: RequestOptions = {},
+): Promise<SuggestCommandersResponse> {
+  /** Ask for five commanders that fit a deck idea (the inspiration tab). */
+  return postJson<SuggestCommandersResponse>('/api/commanders/suggest', payload, signal);
 }
 
 export function fetchHealth(): Promise<HealthStatus> {
