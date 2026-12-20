@@ -23,7 +23,7 @@ from ..config import get_settings
 from ..constants import GAMECHANGER_CATEGORIES, bracket_rules
 from .budget import budget_instructions
 from .deck_roles import JOB_LABELS, MAX_BASICS_MIN_BRACKET, curve_cap, default_targets, max_basics
-from .llm_providers import LLMEmptyResponseError, LLMProvider, create_provider
+from .llm_providers import CALL_USAGE, LLMEmptyResponseError, LLMProvider, create_provider
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +236,7 @@ class LLMService:
         self._call_count = 0
         self._call_count_date = self._today()
         self._daily_token_limit = settings.llm_daily_token_limit
+        self._max_prompt_tokens = settings.llm_max_prompt_tokens
         self._tokens_today = 0
         self._alert_webhook_url = settings.alert_webhook_url
         self._alerted_thresholds: set[int] = set()
@@ -1039,12 +1040,20 @@ class LLMService:
                 provider.label,
             )
             return None
+        prompt_tokens = estimate_tokens(prompt)
+        if self._max_prompt_tokens and prompt_tokens > self._max_prompt_tokens:
+            # Legitimate prompts stay well under this; a bigger one means a padded request.
+            self.last_failure_reason = "the request is too large for the LLM"
+            logger.warning(
+                "Refusing an LLM prompt of ~%d tokens (limit %d).", prompt_tokens, self._max_prompt_tokens
+            )
+            return None
         scope = _request_calls.get()
         if scope is not None and scope[0] >= scope[1]:
             self.last_failure_reason = f"this request already used its {scope[1]} LLM calls"
             logger.warning("Per-request LLM call cap (%d) reached; skipping the call.", scope[1])
             return None
-        if not self._check_and_increment_budget(estimate_tokens(prompt)):
+        if not self._check_and_increment_budget(prompt_tokens):
             self.last_failure_reason = "the daily LLM limit has been reached"
             logger.warning(
                 "Daily LLM budget exhausted (%d/%d calls, ~%d/%d tokens); skipping request "
@@ -1060,6 +1069,36 @@ class LLMService:
         logger.info(
             "%s request: model=%s prompt_chars=%d", provider.label, provider.model, len(prompt)
         )
+        text: Optional[str] = None
+        # What the vendor reports billing for this call (every attempt), thinking included.
+        call_usage: list[dict[str, Any]] = []
+        usage_token = CALL_USAGE.set(call_usage)
+        try:
+            return await self._attempt_calls(provider, prompt, research, prompt_tokens, call_usage)
+        finally:
+            CALL_USAGE.reset(usage_token)
+
+    async def _attempt_calls(
+        self,
+        provider: LLMProvider,
+        prompt: str,
+        research: bool,
+        prompt_tokens: int,
+        call_usage: list[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        """The call with its retries, then the budget correction and JSON parsing."""
+        try:
+            return await self._attempt_calls_inner(provider, prompt, research)
+        finally:
+            # The prompt's estimate was reserved up front; swap it for what was billed.
+            # Thinking tokens never appear in the reply text, so only real usage sees them.
+            billed = sum(u["input_tokens"] + u["output_tokens"] for u in call_usage)
+            if billed:
+                self._tokens_today += max(0, billed - prompt_tokens)
+
+    async def _attempt_calls_inner(
+        self, provider: LLMProvider, prompt: str, research: bool
+    ) -> Optional[dict[str, Any]]:
         text: Optional[str] = None
         # Overload/rate-limit errors from free tiers usually clear within a few seconds.
         retry_delays = [0.0, 2.0, 5.0]
@@ -1095,7 +1134,9 @@ class LLMService:
             self.last_failure_reason = "the model returned no response"
             self._record_llm_failure()
             return None
-        self._tokens_today += estimate_tokens(text)
+        if not getattr(provider, "usage", None):
+            # A provider that reports no usage: fall back to estimating the reply.
+            self._tokens_today += estimate_tokens(text)
         logger.info("%s response: %d chars", provider.label, len(text))
         parsed = self._extract_json(text)
         if parsed is None:

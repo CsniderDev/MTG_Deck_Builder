@@ -441,13 +441,29 @@ live search whose results are cached. A live search per keystroke returned ~1MB 
 
 `LLMService` (`backend/app/services/llm.py`) owns the prompts, retries, JSON extraction, daily call budget and
 circuit breaker; the vendor call itself is delegated to an adapter in `backend/app/services/llm_providers.py`
-(`GeminiProvider` / `OpenAIProvider`, built by `create_provider` from `LLM_PROVIDER`). An adapter only has to
+(`GeminiProvider` / `OpenAIProvider` / `AnthropicProvider`, built by `create_provider` from `LLM_PROVIDER`:
+`gemini`, `openai`/`chatgpt`, `anthropic`/`claude`). An adapter only has to
 implement `generate_json_text(prompt)` (JSON mode, raise `LLMEmptyResponseError` on an empty reply) and
 `is_retryable(exc)`; `generate_research_text(prompt)` (web search on, no JSON mode) is optional - without
 it, research falls back to the model's own knowledge. If the selected provider has no API key — or `LLM_PROVIDER` is unrecognised — the
 service is disabled and the app behaves exactly as it does with no key. Adding another vendor means one new
 adapter class plus a branch in `create_provider`. `GET /api/health` reports the active `llm_provider` label,
 which the frontend header displays.
+
+**Claude** (`AnthropicProvider`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` default `claude-opus-5-5`): no JSON mode, so
+a system line asks for only the JSON object (`_extract_json` tolerates fences); `ANTHROPIC_EFFORT` sets
+`output_config.effort` (blank = the model's default); thinking counts toward `ANTHROPIC_MAX_OUTPUT_TOKENS`
+(16000). Opus/Sonnet 5.5 requests go through the beta endpoint with the server-side refusal fallback
+(`fallbacks: "default"`); Haiku has none. Research uses `web_search_20260318` (`ANTHROPIC_MAX_SEARCHES`, $10 per
+1,000) and sends a `pause_turn` reply back unchanged up to 3 times.
+
+**Usage and comparing models.** Every adapter appends what its vendor reported per call (input/output tokens -
+thinking counted as output - and web searches) to `provider.usage`. `backend/scripts/compare_llms.py` builds
+one deck with several `provider:model[@effort or thinking budget]` specs, one after another, and writes
+`backend/reports/compare-<time>/` (gitignored): `report.md` (time, calls, tokens, searches, cost from
+`scripts/llm_prices.json`; deck price, lands, curve, roles, win conditions; shared-card overlap; strategy,
+overview, decklists), `results.json`, and each deck as a pasteable list. Prices in the JSON are list prices
+checked 2026-12-20 - update them there.
 
 ### Abuse / cost protection layer
 
@@ -463,7 +479,10 @@ someone scripting requests against the Gemini-calling endpoints (full detail in 
   (`_check_and_increment_budget`, `_circuit_open`) and gate every real call in `_generate_json` — once
   either trips, `_generate_json` returns `None` without hitting the network, and the deck builder falls
   back to the heuristic path exactly as it does when the LLM is simply disabled. `GET /api/health` exposes
-  `llm_calls_today`/`llm_daily_call_limit` so usage is visible without reading logs.
+  `llm_calls_today`/`llm_daily_call_limit` so usage is visible without reading logs (in production only with
+  the `X-Admin-Token` header matching `ADMIN_TOKEN`). The token budget charges each call what the vendor
+  reports billing (`CALL_USAGE` in `llm_providers.py`, thinking included) and `LLM_MAX_PROMPT_TOKENS` refuses
+  oversized prompts before any call.
 
 `DeckBuilder` also caches full `build()`/`revamp()` responses for `settings.response_cache_ttl_seconds`
 (default 120s) keyed by a hash of the request's meaningful fields (`_build_cache_key`/`_revamp_cache_key`),

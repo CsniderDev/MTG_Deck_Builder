@@ -20,6 +20,17 @@ class Settings(BaseSettings):
 
     openai_api_key: str = ""
     openai_model: str = "gpt-4.1-mini"
+
+    # Claude (LLM_PROVIDER=anthropic or claude).
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-opus-5-5"
+    # How hard Claude thinks: low / medium / high / xhigh / max. Empty = the model's
+    # default (medium on Opus 5.5 and Haiku 5.5, high on Sonnet 5.5).
+    anthropic_effort: str = ""
+    # Claude's thinking counts toward this, so it needs more room than llm_max_output_tokens.
+    anthropic_max_output_tokens: int = 16000
+    # Web searches per research call ($10 per 1,000 searches).
+    anthropic_max_searches: int = 5
     frontend_origin: str = "http://localhost:5173"
 
     scryfall_base_url: str = "https://api.scryfall.com"
@@ -47,6 +58,9 @@ class Settings(BaseSettings):
     # LLM calls one build/revision may make (a build makes ~5: plan, research,
     # selection, maybe a retry, the play guide).
     llm_max_calls_per_request: int = 8
+    # Largest prompt (estimated tokens, ~4 characters each) sent to the LLM. Real
+    # prompts are 2k-25k; anything bigger came from a padded request and is refused.
+    llm_max_prompt_tokens: int = 60_000
     # Longest reply the model may write per call, in tokens.
     llm_max_output_tokens: int = 8192
     # Builds/revisions running at once: overall and per client. Extra requests are
@@ -73,6 +87,9 @@ class Settings(BaseSettings):
     # Shared access code for a friends-only deployment. When set, build/revamp
     # requests must send it in the X-Access-Code header. Empty disables the check.
     access_code: str = ""
+    # In production /api/health hides LLM usage counters unless the request sends this
+    # in the X-Admin-Token header (a long random string only you know). Empty = hidden.
+    admin_token: str = ""
     # Set to true only when deployed behind a trusted reverse proxy/CDN (e.g.
     # Cloudflare, nginx) that overwrites X-Forwarded-For itself. If the app is
     # ever directly internet-facing, leave this false - X-Forwarded-For is a

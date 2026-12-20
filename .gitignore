@@ -15,3 +15,6 @@ dist/
 .idea/
 
 .TODO/
+
+# LLM comparison reports (backend/scripts/compare_llms.py)
+backend/reports/

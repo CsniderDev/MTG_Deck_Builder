@@ -22,8 +22,8 @@ provider-side spending limit (step 2 of the setup) is the hard ceiling on your c
 | 5 | Turnstile: token must be valid, unused, issued on your site's hostname, for this action (`build`/`revamp`) | bots and scripts | strong: every request costs a solved challenge |
 | 6 | Build slots: 1 running build per client, `MAX_CONCURRENT_BUILDS` (3) overall; extra requests get 429/503 at once | bursts, parallel floods | hard limit |
 | 7 | Per-request LLM call cap (`LLM_MAX_CALLS_PER_REQUEST`, 8; a build makes ~5) | a bug or crafted request looping LLM calls | hard limit |
-| 8 | Daily LLM call budget (`LLM_DAILY_CALL_LIMIT`, 300) and estimated token budget (`LLM_DAILY_TOKEN_LIMIT`, 2M; ~4 characters per token) shared by everyone | total daily spend | hard limit, per server process |
-| 9 | Reply length cap (`LLM_MAX_OUTPUT_TOKENS`, 8192) | runaway outputs | hard limit |
+| 8 | Daily LLM call budget (`LLM_DAILY_CALL_LIMIT`, 300) and token budget (`LLM_DAILY_TOKEN_LIMIT`, 2M) shared by everyone. A call reserves its prompt (~4 characters per token) before it's sent, then is charged what the vendor reports billing - thinking tokens included, which never show in the reply text | total daily spend | hard limit, per server process |
+| 9 | Prompt size cap (`LLM_MAX_PROMPT_TOKENS`, 60k estimated; real prompts are 2k-25k) and reply length cap (`LLM_MAX_OUTPUT_TOKENS`, 8192; Claude `ANTHROPIC_MAX_OUTPUT_TOKENS`, 16000, as its thinking counts toward it) | padded requests, runaway outputs | hard limit |
 | 10 | Circuit breaker: 3 failures in a row pause LLM calls for 60s | hammering a failing provider | hard limit |
 | 11 | Response cache: identical requests within 120s are answered from memory | double-clicks, naive replay scripts | free |
 
@@ -31,8 +31,9 @@ Checks 1-5 run before any work, so a rejected request costs nothing. When a budg
 used up, builds without a concept fall back to the heuristic builder and concept builds
 get a clear error; nothing spends past the limit.
 
-Prompt inputs are capped too (concept/change request 4000 characters, decklist 300 cards,
-lists 500 entries), so one request can't inflate a prompt. A closed tab cancels its build
+Prompt inputs are capped too (concept/change request 4000 characters, commander names 200,
+decklist 300 cards, lists 500 entries), and the prompt size cap catches whatever adds up past
+that, so one request can't inflate a prompt. A closed tab cancels its build
 and the LLM calls in it.
 
 ### Production mode (`APP_ENV=production`)
@@ -58,7 +59,11 @@ but it means one heavy user can lock everyone out.
 - `CLIENT_IP_HEADER`: a single-value header that a proxy you control overwrites, e.g.
   `CF-Connecting-IP` when your own Cloudflare zone sits in front of the API.
 
-To find the right setting, deploy and build a deck from the site. Each build logs
+`render.yaml` sets `TRUST_X_FORWARDED_FOR=true` and `TRUSTED_PROXY_HOPS=1`: Render appends
+the address it saw, so the right-most entry is the visitor and can't be forged. Even if
+that turned out wrong it is never worse than no setting (it would point at a Render proxy).
+
+To check the setting, deploy and build a deck from the site. Each build logs
 `Starting build for <ip> (... x-forwarded-for='...')`. Compare that header with your
 real IP (search "what is my IP"), then pick the hop count from the right that lands on
 it. A forged entry added by the client always sits to the left. Reports from Render users say Render appends to
@@ -84,7 +89,9 @@ the header without clearing it, but Render doesn't document this, so check it yo
 - **Pinned dependencies**: `backend/requirements-lock.txt` is hash-checked on Render;
   Dependabot opens weekly update PRs.
 - **Monitoring**: `GET /api/health` shows `llm_calls_today`, `llm_tokens_today`, their
-  limits and `builds_running`. `ALERT_WEBHOOK_URL` (any endpoint accepting `{"text": ...}`, e.g.
+  limits and `builds_running` - in production only to a request with the `X-Admin-Token`
+  header matching `ADMIN_TOKEN` (they'd tell an attacker when the budget is nearly used up);
+  everyone else sees just status, provider and whether an access code is needed. `ALERT_WEBHOOK_URL` (any endpoint accepting `{"text": ...}`, e.g.
   a Slack webhook) is notified at 80% and 100% of the daily call budget.
 
 ### What the in-app budgets don't cover
@@ -110,17 +117,23 @@ the provider-side limit below matters.
    - OpenAI: use a dedicated project with its own key, set the project's monthly budget
      and usage limits (platform.openai.com > Settings > Limits), and load only a small
      prepaid credit balance. With auto-recharge off, the balance is the hard ceiling.
+   - Claude: use a dedicated workspace and key in the Claude Console, set the workspace's
+     monthly spend limit, and keep auto-reload off on prepaid credits.
+   - Restrict every key to the one API it's for (Google Cloud > Credentials > API
+     restrictions: Generative Language API only).
 3. **Create the Turnstile widget** (Cloudflare dashboard > Turnstile, free) with your site's
    hostname. Set `TURNSTILE_SECRET_KEY` on Render and `VITE_TURNSTILE_SITE_KEY` as a GitHub
    repository variable, then redeploy both.
 4. **Set `FRONTEND_ORIGIN`** on Render to exactly your site's origin (scheme + host, no
    path), e.g. `https://csniderdev.github.io`.
-5. **Configure the client IP** as described above (`TRUST_X_FORWARDED_FOR` +
-   `TRUSTED_PROXY_HOPS`, or `CLIENT_IP_HEADER`).
-6. **Pick budgets you're comfortable with.** `render.yaml` starts at 100 calls and 1M
+5. **Check the client IP** setting as described above (`render.yaml` sets
+   `TRUST_X_FORWARDED_FOR` + `TRUSTED_PROXY_HOPS=1`).
+6. **Set `ADMIN_TOKEN`** on Render to a long random string (e.g. from a password manager) to
+   read the usage counters: `curl -H "X-Admin-Token: <it>" https://<api>/api/health`.
+7. **Pick budgets you're comfortable with.** `render.yaml` starts at 100 calls and 1M
    estimated tokens a day, about 20-30 builds. At Gemini 2.5 Flash's paid rates that's
    well under a dollar a day; check current pricing for your model.
-7. **Optional:** `ACCESS_CODE` for a friends-only site; `ALERT_WEBHOOK_URL` for usage
+8. **Optional:** `ACCESS_CODE` for a friends-only site; `ALERT_WEBHOOK_URL` for usage
    alerts; Cloudflare in front of the API for edge rate limiting (and then
    `CLIENT_IP_HEADER=CF-Connecting-IP`).
 

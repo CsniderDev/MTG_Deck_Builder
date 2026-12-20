@@ -1,0 +1,30 @@
+{
+  "_about": "List prices in USD for compare_llms.py: per 1M tokens (input, output - thinking is billed as output) and per 1,000 web searches. Checked 2026-12-20 from each vendor's pricing page; prices change, so check again before relying on a total. Add a model here to get a cost for it. 'unverified' = not confirmed on the current page.",
+  "models": {
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "_note": "prompts up to 100K tokens"},
+
+    "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "search_input_tokens": 8000},
+    "gpt-4.1": {"input": 2.00, "output": 8.00},
+    "gpt-5.4-mini": {"input": 0.75, "output": 4.50},
+    "gpt-5.4": {"input": 2.50, "output": 15.00},
+    "gpt-6-luna": {"input": 0.10, "output": 0.50},
+    "gpt-6.1-terra": {"input": 1.00, "output": 5.00},
+    "gpt-6.2-sol": {"input": 2.00, "output": 10.00},
+
+    "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "unverified": true},
+    "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40, "_note": "no longer offered to new API users"},
+    "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
+    "gemini-2.5-pro": {"input": 1.25, "output": 10.00, "unverified": true},
+    "gemini-3-flash-preview": {"input": 0.50, "output": 3.00},
+    "gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00}
+  },
+  "searches_per_1000": {
+    "anthropic": 10.00,
+    "openai": 10.00,
+    "gemini-2.5": 35.00,
+    "gemini": 14.00
+  },
+  "_search_notes": "Gemini bills per grounded prompt (one per research call that searched), after a free daily/monthly allowance this ignores. OpenAI's gpt-4.1-mini also bills 8,000 input tokens per search ('search_input_tokens')."
+}

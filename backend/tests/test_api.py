@@ -267,6 +267,25 @@ def test_revamp_endpoint_success(client):
     assert sum(c["count"] for c in body["decklist"]) == 99
 
 
+def test_production_health_hides_usage_counters_except_from_the_admin(client, monkeypatch):
+    monkeypatch.setattr(main_module.settings, "app_env", "production")
+    monkeypatch.setattr(main_module.settings, "admin_token", "a-long-random-admin-token")
+    public = client.get("/api/health").json()
+    assert public["status"] == "ok" and "llm_enabled" in public
+    assert "llm_calls_today" not in public and "builds_running" not in public
+    wrong = client.get("/api/health", headers={"X-Admin-Token": "guess"}).json()
+    assert "llm_calls_today" not in wrong
+    admin = client.get("/api/health", headers={"X-Admin-Token": "a-long-random-admin-token"}).json()
+    assert "llm_calls_today" in admin and "llm_daily_token_limit" in admin
+
+
+def test_revamp_text_fields_are_size_limited(client):
+    deck = [{"name": "Sol Ring", "count": 1}]
+    base = {"bracket": 3, "previous_decklist": deck, "change_request": "more ramp"}
+    assert client.post("/api/decks/revamp", json={**base, "commander": "A" * 201}).status_code == 422
+    assert client.post("/api/decks/revamp", json={**base, "commander": "Atraxa", "prompt": "x" * 4001}).status_code == 422
+
+
 def test_access_code_required_when_configured(client, monkeypatch):
     monkeypatch.setattr(main_module.settings, "access_code", "friends-only")
     payload = {"commander": "Atraxa", "bracket": 3, "prompt": ""}

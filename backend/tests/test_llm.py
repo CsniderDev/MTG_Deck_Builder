@@ -7,6 +7,7 @@ import pytest
 from app.config import get_settings
 from app.services.llm import LLMService, _compact_decklist_for_prompt
 from app.services.llm_providers import (
+    AnthropicProvider,
     GeminiProvider,
     LLMEmptyResponseError,
     OpenAIProvider,
@@ -40,7 +41,7 @@ class _FakeProvider:
 
 def _service_with_env(monkeypatch, **env):
     """Build an LLMService from the given env vars (overriding anything in backend/.env)."""
-    for key in ("LLM_PROVIDER", "GEMINI_API_KEY", "OPENAI_API_KEY"):
+    for key in ("LLM_PROVIDER", "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.setenv(key, env.get(key, ""))
     get_settings.cache_clear()
     try:
@@ -129,8 +130,158 @@ def test_openai_without_its_key_is_disabled_even_if_gemini_key_set(monkeypatch):
 
 
 def test_unknown_provider_is_disabled(monkeypatch):
-    svc = _service_with_env(monkeypatch, LLM_PROVIDER="claude", GEMINI_API_KEY="test-key")
+    svc = _service_with_env(monkeypatch, LLM_PROVIDER="mistral", GEMINI_API_KEY="test-key")
     assert svc.enabled is False
+
+
+def test_claude_selected_by_either_name(monkeypatch):
+    for name in ("anthropic", "Claude"):
+        svc = _service_with_env(monkeypatch, LLM_PROVIDER=name, ANTHROPIC_API_KEY="sk-ant-test")
+        assert svc.enabled is True
+        assert isinstance(svc._provider, AnthropicProvider)
+        assert svc._provider.label == "Claude"
+    assert _service_with_env(monkeypatch, LLM_PROVIDER="claude", GEMINI_API_KEY="test-key").enabled is False
+
+
+class _FakeAnthropicMessages:
+    """Scripted ``messages.create``: returns the queued responses in order."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        # Snapshot the messages: the provider keeps appending to the same list.
+        self.calls.append({**kwargs, "messages": list(kwargs.get("messages", []))})
+        return self._responses.pop(0)
+
+
+def _claude_response(text="", stop_reason="end_turn", input_tokens=100, output_tokens=20, searches=0, content=None):
+    blocks = content if content is not None else ([SimpleNamespace(type="text", text=text)] if text else [])
+    usage = SimpleNamespace(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_creation_input_tokens=0,
+        cache_read_input_tokens=0,
+        server_tool_use=SimpleNamespace(web_search_requests=searches),
+    )
+    return SimpleNamespace(content=blocks, stop_reason=stop_reason, stop_details=None, usage=usage)
+
+
+def _claude_provider(model, responses, **kwargs):
+    provider = AnthropicProvider("sk-ant-test", model, **kwargs)
+    plain, beta = _FakeAnthropicMessages(responses), _FakeAnthropicMessages(responses)
+    provider._client = SimpleNamespace(messages=plain, beta=SimpleNamespace(messages=beta))
+    return provider, plain, beta
+
+
+@pytest.mark.asyncio
+async def test_claude_provider_returns_text_and_records_usage():
+    provider, plain, beta = _claude_provider("claude-haiku-5-5", [_claude_response(_OK_JSON)], effort="low")
+    assert await provider.generate_json_text("Respond in JSON") == _OK_JSON
+    call = plain.calls[0]
+    assert call["model"] == "claude-haiku-5-5" and call["max_tokens"] == 16000
+    assert call["output_config"] == {"effort": "low"}
+    assert "only the JSON object" in call["system"]
+    assert call["messages"] == [{"role": "user", "content": "Respond in JSON"}]
+    assert not beta.calls  # Haiku has no refusal fallback
+    assert list(provider.usage) == [{"kind": "json", "input_tokens": 100, "output_tokens": 20, "searches": 0}]
+
+
+@pytest.mark.asyncio
+async def test_claude_opus_and_sonnet_use_the_server_side_refusal_fallback():
+    provider, plain, beta = _claude_provider("claude-opus-5-5", [_claude_response(_OK_JSON)])
+    await provider.generate_json_text("Respond in JSON")
+    assert not plain.calls
+    assert beta.calls[0]["fallbacks"] == "default"
+    assert beta.calls[0]["betas"] == ["server-side-fallback-2026-07-01"]
+    assert "output_config" not in beta.calls[0]  # no effort set: the model's default
+
+
+@pytest.mark.asyncio
+async def test_claude_refusal_and_empty_replies_raise():
+    provider, _, _ = _claude_provider("claude-haiku-5-5", [_claude_response(stop_reason="refusal"), _claude_response()])
+    with pytest.raises(LLMEmptyResponseError, match="refusal"):
+        await provider.generate_json_text("x")
+    with pytest.raises(LLMEmptyResponseError, match="end_turn"):
+        await provider.generate_json_text("x")
+
+
+@pytest.mark.asyncio
+async def test_claude_research_searches_and_continues_a_paused_turn():
+    paused_content = [SimpleNamespace(type="server_tool_use", text=None)]
+    provider, plain, _ = _claude_provider(
+        "claude-haiku-5-5",
+        [
+            _claude_response(stop_reason="pause_turn", searches=3, content=paused_content),
+            _claude_response('Found these. {"cards": []}', searches=2),
+        ],
+        max_searches=4,
+    )
+    text = await provider.generate_research_text("Find cards. Respond in JSON")
+    assert text.endswith('{"cards": []}')
+    assert plain.calls[0]["tools"] == [{"type": "web_search_20260318", "name": "web_search", "max_uses": 4}]
+    # The paused turn goes back unchanged as the assistant message; no extra user message.
+    assert plain.calls[1]["messages"][-1] == {"role": "assistant", "content": paused_content}
+    assert len(plain.calls[1]["messages"]) == 2
+    assert [u["searches"] for u in provider.usage] == [3, 2]
+
+
+class _BillingProvider(_FakeProvider):
+    """A fake that reports usage like the real adapters (here: lots of hidden thinking)."""
+
+    def __init__(self, responses, billed_in, billed_out):
+        super().__init__(responses)
+        from app.services.llm_providers import _UsageLog, _new_usage_log
+
+        self.usage = _new_usage_log()
+        self._billed = (billed_in, billed_out)
+        self._record_usage = _UsageLog._record_usage.__get__(self)
+
+    async def generate_json_text(self, prompt):
+        self._record_usage("json", *self._billed)
+        return await super().generate_json_text(prompt)
+
+
+@pytest.mark.asyncio
+async def test_daily_token_budget_counts_billed_tokens_including_thinking(monkeypatch):
+    svc = _service_with_fake(monkeypatch, [])
+    # A short reply, but the vendor billed 5,000 thinking/output tokens.
+    svc._provider = _BillingProvider([_OK_JSON], billed_in=1_000, billed_out=5_000)
+    before = svc._tokens_today
+    assert await svc._generate_json("Respond in JSON") is not None
+    assert svc._tokens_today - before == 6_000
+
+
+@pytest.mark.asyncio
+async def test_oversized_prompts_are_refused_before_any_call(monkeypatch):
+    svc = _service_with_fake(monkeypatch, [_OK_JSON], _max_prompt_tokens=1_000)
+    assert await svc._generate_json("x" * 8_000) is None
+    assert svc.last_failure_reason == "the request is too large for the LLM"
+    assert svc._provider.calls == 0 and svc._call_count == 0
+
+
+def test_usage_log_is_bounded():
+    from app.services.llm_providers import USAGE_LOG_SIZE
+
+    provider = AnthropicProvider("sk-ant-test", "claude-haiku-5-5")
+    for _ in range(USAGE_LOG_SIZE + 10):
+        provider._record_usage("json", 1, 1)
+    assert len(provider.usage) == USAGE_LOG_SIZE
+
+
+def test_claude_retryable_errors():
+    import anthropic
+    import httpx2
+
+    def status_error(cls, status):
+        request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        return cls("boom", response=httpx2.Response(status, request=request), body=None)
+
+    provider = AnthropicProvider("sk-ant-test", "claude-haiku-5-5")
+    assert provider.is_retryable(status_error(anthropic.InternalServerError, 529)) is True
+    assert provider.is_retryable(status_error(anthropic.RateLimitError, 429)) is True
+    assert provider.is_retryable(status_error(anthropic.BadRequestError, 400)) is False
 
 
 # --- Provider adapters ----------------------------------------------------------

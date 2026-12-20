@@ -111,10 +111,10 @@ class DeckPlan(BaseModel):
 
 
 class RevampDeckRequest(BaseModel):
-    commander: str
+    commander: str = Field(..., min_length=1, max_length=200)
     secondary_commander: Optional[str] = Field(default=None, max_length=200)
     bracket: BracketLevel
-    prompt: str = ""
+    prompt: str = Field(default="", max_length=4000)
     gamechangers: list[str] = Field(default_factory=list, max_length=500)
     banned_list: list[str] = Field(default_factory=list, max_length=500)
     previous_version: int = 1

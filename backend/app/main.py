@@ -164,19 +164,33 @@ def _require_access_code(request: Request) -> None:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, object]:
-    """Report whether the API is reachable and which LLM provider (if any) is configured."""
-    return {
+async def health(request: Request) -> dict[str, object]:
+    """Report whether the API is reachable and which LLM provider (if any) is configured.
+
+    In production the usage counters (how close the daily limits are) are shown only to a
+    request with the right ``X-Admin-Token``: they'd tell an attacker when to strike.
+    """
+    body: dict[str, object] = {
         "status": "ok",
         "llm_enabled": app.state.llm.enabled,
         "llm_provider": getattr(app.state.llm, "provider_label", None),
-        "llm_calls_today": getattr(app.state.llm, "calls_today", None),
-        "llm_daily_call_limit": getattr(app.state.llm, "daily_call_limit", None),
-        "llm_tokens_today": getattr(app.state.llm, "tokens_today", None),
-        "llm_daily_token_limit": getattr(app.state.llm, "daily_token_limit", None),
-        "builds_running": build_slots.running,
         "access_code_required": bool(settings.access_code),
     }
+    provided = request.headers.get("x-admin-token", "")
+    is_admin = bool(settings.admin_token) and hmac.compare_digest(
+        provided.encode(), settings.admin_token.encode()
+    )
+    if not settings.is_production or is_admin:
+        body.update(
+            {
+                "llm_calls_today": getattr(app.state.llm, "calls_today", None),
+                "llm_daily_call_limit": getattr(app.state.llm, "daily_call_limit", None),
+                "llm_tokens_today": getattr(app.state.llm, "tokens_today", None),
+                "llm_daily_token_limit": getattr(app.state.llm, "daily_token_limit", None),
+                "builds_running": build_slots.running,
+            }
+        )
+    return body
 
 
 # How often a running build/revision checks whether its browser is still connected.
