@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { DeckResponse, DeckSubstitution, MagicCard } from '../types';
 import MagicCardItem from './MagicCard';
 import DeckStats from './DeckStats';
@@ -6,6 +6,20 @@ import DeckDiff from './DeckDiff';
 import DeckGuide from './DeckGuide';
 import TurnstileWidget from './TurnstileWidget';
 import BudgetField, { parseBudget } from './BudgetField';
+
+// Basics have no cut button: the land count and basic balance decide them.
+const BASIC_LANDS = new Set(
+  ['Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes'].flatMap((name) => [name, `Snow-Covered ${name}`]),
+);
+// Sent when cards are picked to cut but the request box is empty.
+export const CUT_ONLY_REQUEST = 'Cut the selected cards and replace each with a card that does the same job.';
+// Section links shown on small screens, where the sections stack.
+const JUMP_LINKS = [
+  { id: 'deck-cards', label: 'Cards' },
+  { id: 'deck-revamp', label: 'Revamp' },
+  { id: 'deck-guide', label: 'Guide' },
+  { id: 'deck-stats', label: 'Stats' },
+];
 
 // Display groups, in on-screen order. A card with several types goes in the first
 // matching group by TYPE_PRIORITY (e.g. an artifact creature is a Creature).
@@ -69,7 +83,12 @@ export function buildDeckText(deck: DeckResponse): string {
 export interface DeckResultProps {
   deck: DeckResponse;
   /** ``upgradeBudget`` caps what this revision's added cards cost (USD); omitted when blank. */
-  onRevamp: (changeRequest: string, turnstileToken?: string, upgradeBudget?: number) => Promise<boolean>;
+  onRevamp: (
+    changeRequest: string,
+    turnstileToken?: string,
+    upgradeBudget?: number,
+    selectedCuts?: string[],
+  ) => Promise<boolean>;
   onRevertSubstitution: (substitution: DeckSubstitution) => void;
   revamping?: boolean;
   /** A change request typed before a refresh, restored into the box. */
@@ -79,6 +98,9 @@ export interface DeckResultProps {
   /** The upgrade budget typed before a refresh, and its draft callback. */
   initialRevampBudget?: string;
   onRevampBudgetDraft?: (text: string) => void;
+  /** Cards picked to cut before a refresh, and the callback that saves the picks. */
+  initialSelectedCuts?: string[];
+  onSelectedCutsDraft?: (names: string[]) => void;
 }
 
 export default function DeckResult({
@@ -90,6 +112,8 @@ export default function DeckResult({
   onChangeRequestDraft,
   initialRevampBudget = '',
   onRevampBudgetDraft,
+  initialSelectedCuts = [],
+  onSelectedCutsDraft,
 }: DeckResultProps): React.ReactElement {
   /** Render the current deck, explanation, and revamp controls. */
   const [changeRequest, setChangeRequestState] = useState<string>(initialChangeRequest);
@@ -104,6 +128,30 @@ export default function DeckResult({
     setRevampBudgetState(text);
     onRevampBudgetDraft?.(text);
   }
+  const [selectedCuts, setSelectedCutsState] = useState<string[]>(initialSelectedCuts);
+  // The latest picks, so two quick taps don't both start from the same list.
+  const cutsRef = useRef<string[]>(initialSelectedCuts);
+  const [planOpen, setPlanOpen] = useState<boolean>(false);
+
+  function setSelectedCuts(names: string[]): void {
+    cutsRef.current = names;
+    setSelectedCutsState(names);
+    onSelectedCutsDraft?.(names);
+  }
+
+  function toggleCut(name: string): void {
+    const current = cutsRef.current;
+    setSelectedCuts(current.includes(name) ? current.filter((n) => n !== name) : [...current, name]);
+  }
+
+  // A pick whose card has left the deck (a revision, a reverted swap) is dropped.
+  useEffect(() => {
+    const inDeck = new Set(deck.decklist.map((card) => card.name));
+    const kept = selectedCuts.filter((name) => inDeck.has(name));
+    if (kept.length !== selectedCuts.length) setSelectedCuts(kept);
+  }, [deck.decklist]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const cutSet = useMemo(() => new Set(selectedCuts), [selectedCuts]);
   const [copied, setCopied] = useState<boolean>(false);
   const [turnstileToken, setTurnstileToken] = useState<string>('');
   const [turnstileReset, setTurnstileReset] = useState<number>(0);
@@ -127,20 +175,25 @@ export default function DeckResult({
   async function handleRevampSubmit(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     /** Submit the inline revamp request and clear the text field only after success. */
     event.preventDefault();
-    if (!changeRequest.trim()) return;
+    const text = changeRequest.trim() || (selectedCuts.length ? CUT_ONLY_REQUEST : '');
+    if (!text) return;
     // Only pass the optional arguments that are set, so callers/tests that assert on
-    // onRevamp's call args aren't affected when Turnstile or the budget isn't used.
+    // onRevamp's call args aren't affected when Turnstile, the budget or cuts aren't used.
     const upgradeBudget = parseBudget(revampBudget);
-    const succeeded = upgradeBudget !== undefined
-      ? await onRevamp(changeRequest.trim(), turnstileToken || undefined, upgradeBudget)
-      : turnstileToken
-        ? await onRevamp(changeRequest.trim(), turnstileToken)
-        : await onRevamp(changeRequest.trim());
+    const args: [string, string?, number?, string[]?] = [
+      text,
+      turnstileToken || undefined,
+      upgradeBudget,
+      selectedCuts.length ? selectedCuts : undefined,
+    ];
+    while (args.length > 1 && args[args.length - 1] === undefined) args.pop();
+    const succeeded = await onRevamp(...args);
     // The token is single-use, whether or not the revision worked.
     if (turnstileToken) setTurnstileReset((n) => n + 1);
     if (succeeded) {
       setChangeRequest('');
       setRevampBudget('');
+      setSelectedCuts([]);
     }
   }
 
@@ -172,15 +225,21 @@ export default function DeckResult({
             <span className="badge">v{deck.version}</span>
           </h2>
           <p className="deck-meta">
-            <span className="chip">Bracket {deck.bracket}</span> {deck.bracket_description}
+            <span className="chip">Bracket {deck.bracket}</span>{' '}
+            <span className="deck-meta__bracket">{deck.bracket_description}</span>
           </p>
           <p className="muted">
             {totalCards} cards total · source: {deck.source}
           </p>
           {deck.plan?.strategy && (
-            <p className="deck-plan">
-              <strong>Game plan:</strong> {deck.plan.strategy}
-            </p>
+            <div className={`deck-plan deck-plan--foldable${planOpen ? ' deck-plan--open' : ''}`}>
+              <p>
+                <strong>Game plan:</strong> {deck.plan.strategy}
+              </p>
+              <button type="button" className="link-button deck-plan__more" onClick={() => setPlanOpen(!planOpen)}>
+                {planOpen ? 'Show less' : 'Show more'}
+              </button>
+            </div>
           )}
           <div className="deck-actions">
             <button type="button" className="primary" onClick={handleCopy}>
@@ -190,29 +249,59 @@ export default function DeckResult({
         </div>
       </header>
 
-      <DeckStats deck={deck} />
-      <DeckGuide deck={deck} />
+      <nav className="deck-jump" aria-label="Jump to a section">
+        {JUMP_LINKS.filter((link) => link.id !== 'deck-guide' || deck.guide).map((link) => (
+          <a key={link.id} href={`#${link.id}`}>
+            {link.label}
+          </a>
+        ))}
+      </nav>
+
+      <div className="deck-result__stats" id="deck-stats">
+        <DeckStats deck={deck} />
+      </div>
+      <div className="deck-result__guide" id="deck-guide">
+        <DeckGuide deck={deck} />
+      </div>
       {deck?.substitutions?.length ? (
-        <DeckDiff substitutions={deck.substitutions} onRevertSubstitution={onRevertSubstitution} />
+        <div className="deck-result__diff">
+          <DeckDiff substitutions={deck.substitutions} onRevertSubstitution={onRevertSubstitution} />
+        </div>
       ) : null}
       <div className="deck-result__body">
-        <div className="deck-list">
+        <div className="deck-list" id="deck-cards">
           {grouped.map(([cat, cards]) => (
             <div className="category" key={cat}>
               <h3>
                 {cat} <span className="category__count">({cards.reduce((sum, c) => sum + (c.count || 1), 0)})</span>
               </h3>
               <ul className="card-stack-list">
-                {cards.map((card) => (
-                  <li key={card.name} className="card-stack-item">
-                    <div className="card-stack-media">
-                      <MagicCardItem card={card as MagicCard} />
-                    </div>
-                    <div className="card-label">
-                      <span className="count">{card.count}x</span> {card.name}
-                    </div>
-                  </li>
-                ))}
+                {cards.map((card) => {
+                  const picked = cutSet.has(card.name);
+                  return (
+                    <li key={card.name} className={`card-stack-item${picked ? ' card-stack-item--cut' : ''}`}>
+                      <div className="card-stack-media">
+                        <MagicCardItem card={card as MagicCard} />
+                      </div>
+                      <div className="card-label">
+                        <span className="count">{card.count}x</span>
+                        <span className="card-label__name">{card.name}</span>
+                        {!BASIC_LANDS.has(card.name) && (
+                          <button
+                            type="button"
+                            className="cut-toggle"
+                            aria-pressed={picked}
+                            aria-label={picked ? `Keep ${card.name}` : `Cut ${card.name}`}
+                            title={picked ? 'Keep this card' : 'Cut this card in the next revision'}
+                            onClick={() => toggleCut(card.name)}
+                          >
+                            {picked ? 'Keep' : '\u2715'}
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           ))}
@@ -233,8 +322,35 @@ export default function DeckResult({
             </>
           )}
 
-          <h3>Revamp this deck</h3>
+          <h3 id="deck-revamp">Revamp this deck</h3>
           <form onSubmit={handleRevampSubmit}>
+            {selectedCuts.length ? (
+              <div className="cut-picks">
+                <div className="cut-picks__header">
+                  <span>
+                    Cutting {selectedCuts.length} card{selectedCuts.length === 1 ? '' : 's'}
+                  </span>
+                  <button type="button" className="link-button" onClick={() => setSelectedCuts([])}>
+                    Clear
+                  </button>
+                </div>
+                <ul aria-label="Cards to cut">
+                  {selectedCuts.map((name) => (
+                    <li key={name}>
+                      {name}
+                      <button type="button" aria-label={`Keep ${name}`} onClick={() => toggleCut(name)}>
+                        {'\u00d7'}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <p className="field__hint">Each one is replaced by a card that does the same job.</p>
+              </div>
+            ) : (
+              <p className="field__hint cut-picks__tip">
+                Tip: tap {'\u2715'} next to a card in the list to cut it.
+              </p>
+            )}
             <BudgetField
               id="revamp-budget"
               value={revampBudget}
@@ -263,7 +379,11 @@ export default function DeckResult({
               placeholder="e.g. 'Swap out the infinite combos, add more board wipes, lower the curve.' (Ctrl+Enter to submit)"
             />
             <TurnstileWidget onTokenChange={setTurnstileToken} action="revamp" resetKey={turnstileReset} />
-            <button type="submit" className="primary" disabled={revamping || !changeRequest.trim()}>
+            <button
+              type="submit"
+              className="primary"
+              disabled={revamping || (!changeRequest.trim() && !selectedCuts.length)}
+            >
               {revamping && <span className="spinner" aria-hidden="true" />}
               {revamping ? 'Revamping…' : `Generate v${deck.version + 1}`}
             </button>

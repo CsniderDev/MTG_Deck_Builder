@@ -97,6 +97,9 @@ class RevampDeckRequest(BaseModel):
     previous_version: int = 1
     previous_decklist: list[MagicCard] = Field(..., max_length=300)
     change_request: str = Field(..., min_length=1, max_length=4000)
+    # Cards the user picked to cut in the deck view; they are cut like "cut X" in
+    # the change request (names not in the deck are ignored).
+    selected_cuts: list[str] = Field(default_factory=list, max_length=100)
     # The budget box: what the cards this revision ADDS may cost in total (USD), lands
     # included; cutting cards frees up nothing. Empty keeps the deck's own budget rules.
     upgrade_budget: Optional[float] = Field(default=None, gt=0, le=100000)

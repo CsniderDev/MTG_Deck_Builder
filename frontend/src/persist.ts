@@ -20,6 +20,8 @@ export interface SavedState {
   changeRequest: string;
   /** The upgrade budget typed for the next revision. */
   revampBudget: string;
+  /** Cards picked to cut in the next revision. */
+  selectedCuts: string[];
 }
 
 export const STORAGE_KEY = 'mtg_deck_forge_state_v1';
@@ -33,6 +35,7 @@ export const EMPTY_STATE: SavedState = {
   previousLibrary: null,
   changeRequest: '',
   revampBudget: '',
+  selectedCuts: [],
 };
 
 function withoutToken<T extends { turnstile_token?: string } | null>(values: T): T {
@@ -59,6 +62,10 @@ export function loadSavedState(): SavedState {
       previousLibrary: deck && Array.isArray(parsed.previousLibrary) ? parsed.previousLibrary : null,
       changeRequest: typeof parsed.changeRequest === 'string' ? parsed.changeRequest : '',
       revampBudget: typeof parsed.revampBudget === 'string' ? parsed.revampBudget : '',
+      selectedCuts:
+        deck && Array.isArray(parsed.selectedCuts)
+          ? parsed.selectedCuts.filter((name): name is string => typeof name === 'string')
+          : [],
     };
   } catch {
     return EMPTY_STATE;

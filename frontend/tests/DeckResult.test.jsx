@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import DeckResult, { buildDeckText } from '../src/components/DeckResult';
+import DeckResult, { CUT_ONLY_REQUEST, buildDeckText } from '../src/components/DeckResult';
 
 function makeDeck(overrides = {}) {
   return {
@@ -219,5 +219,62 @@ describe('DeckResult', () => {
     expect(screen.getByRole('heading', { name: 'What changed in v2' })).toBeInTheDocument();
     expect(screen.getByText('Swapped in more removal.')).toBeInTheDocument();
     expect(screen.getByText('Whole-deck overview.')).toBeInTheDocument();
+  });
+  it('marks cards to cut in the list and sends them with the revision', async () => {
+    const onRevamp = vi.fn().mockResolvedValue(true);
+    const onSelectedCutsDraft = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <DeckResult
+        deck={makeDeck()}
+        onRevamp={onRevamp}
+        onRevertSubstitution={() => {}}
+        revamping={false}
+        onSelectedCutsDraft={onSelectedCutsDraft}
+      />,
+    );
+    // Basics have no cut button.
+    expect(screen.queryByRole('button', { name: 'Cut Forest' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Cut Sol Ring' }));
+    await user.click(screen.getByRole('button', { name: 'Cut Arcane Signet' }));
+    expect(screen.getByRole('button', { name: 'Keep Sol Ring', pressed: true })).toBeInTheDocument();
+    const picks = screen.getByRole('list', { name: 'Cards to cut' });
+    expect(within(picks).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      'Sol Ring\u00d7',
+      'Arcane Signet\u00d7',
+    ]);
+    expect(onSelectedCutsDraft).toHaveBeenLastCalledWith(['Sol Ring', 'Arcane Signet']);
+
+    // Un-pick one from the revamp panel, then submit with an empty request box.
+    await user.click(within(picks).getByRole('button', { name: 'Keep Arcane Signet' }));
+    await user.click(screen.getByRole('button', { name: /generate v2/i }));
+    expect(onRevamp).toHaveBeenCalledWith(CUT_ONLY_REQUEST, undefined, undefined, ['Sol Ring']);
+    expect(screen.queryByRole('list', { name: 'Cards to cut' })).not.toBeInTheDocument();
+  });
+
+  it('restores picked cuts and drops ones no longer in the deck', () => {
+    render(
+      <DeckResult
+        deck={makeDeck()}
+        onRevamp={() => {}}
+        onRevertSubstitution={() => {}}
+        revamping={false}
+        initialSelectedCuts={['Sol Ring', 'Gone Card']}
+      />,
+    );
+    const picks = screen.getByRole('list', { name: 'Cards to cut' });
+    expect(within(picks).getAllByRole('listitem')).toHaveLength(1);
+    expect(screen.getByText('Cutting 1 card')).toBeInTheDocument();
+  });
+
+  it('shows section links for small screens', () => {
+    render(<DeckResult deck={makeDeck()} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
+    const nav = screen.getByRole('navigation', { name: 'Jump to a section' });
+    expect(within(nav).getAllByRole('link').map((a) => a.getAttribute('href'))).toEqual([
+      '#deck-cards',
+      '#deck-revamp',
+      '#deck-stats',
+    ]);
   });
 });

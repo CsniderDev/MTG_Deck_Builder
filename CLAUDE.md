@@ -299,6 +299,16 @@ request names the card: the prompt lists them, `_protect_locked_cards` strips th
 "removed" list (the now-uneven swap's additions are dropped), and the land floor, `_fit_deck_size` and
 budget enforcement skip them. The returned plan keeps only kept cards still in the deck.
 
+**Picking cuts in the deck view.** Each nonbasic card in `DeckResult` has a cut toggle (always shown on touch
+screens, on hover with a mouse); picks are listed in the revamp panel, saved by `persist.ts`
+(`selectedCuts`), dropped when the card leaves the deck, and sent as `RevampDeckRequest.selected_cuts`.
+`_revision_context` maps them to the deck's spelling and puts them first in `requested_cuts`, so they are
+cut exactly like "cut X" wording (prompt line, swap target, `_force_requested_cuts`, `cut_cards`), and a
+picked kept card is unlocked. With an empty request box the frontend sends `CUT_ONLY_REQUEST`.
+On screens up to 768px the deck result reorders with CSS (`order`): compact header, a sticky
+`.deck-jump` bar (Cards / Revamp / Guide / Stats), then the deck list and revamp panel, then the diff,
+guide and stats. Grid columns there are `minmax(0, 1fr)`: a plain `1fr` grows to the longest card name.
+
 **Removed cards stay out.** `DeckPlan.cut_cards` collects every card a revision swapped out, every
 card the change request asked to cut, and (client-side, in `applySubstitutionRevert`) the cards a
 reverted swap had added. Revamp lists them as NEVER ADD in the prompt; `_replace_blocked_additions`

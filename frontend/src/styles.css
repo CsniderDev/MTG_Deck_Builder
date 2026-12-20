@@ -472,7 +472,7 @@ button.secondary:hover:not(:disabled) { background: var(--panel-3); }
   align-items: start;
 }
 @media (max-width: 960px) {
-  .deck-result__body { grid-template-columns: 1fr; }
+  .deck-result__body { grid-template-columns: minmax(0, 1fr); }
 }
 
 .deck-list {
@@ -667,3 +667,135 @@ button.secondary:hover:not(:disabled) { background: var(--panel-3); }
   letter-spacing: 0.07em;
 }
 .deck-guide__hand { border-left: 3px solid var(--accent); }
+/* ---- Cutting cards from the list ------------------------------------------ */
+.card-label__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cut-toggle {
+  flex: none;
+  margin-left: 8px;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cut-toggle:hover, .cut-toggle:focus-visible { color: #ff8a8a; border-color: rgba(255, 120, 120, 0.5); }
+@media (hover: hover) {
+  /* Mouse users see the button on hover; touch screens always show it. */
+  .cut-toggle { opacity: 0; }
+  .card-stack-item:hover .cut-toggle, .cut-toggle:focus-visible, .cut-toggle[aria-pressed='true'] { opacity: 1; }
+}
+.card-stack-item--cut .card-label__name { text-decoration: line-through; color: var(--muted); }
+.card-stack-item--cut .card-image { opacity: 0.45; }
+.card-stack-item--cut .cut-toggle { color: var(--text); border-color: var(--border-strong); background: var(--panel); }
+
+.cut-picks {
+  border: 1px solid rgba(255, 120, 120, 0.35);
+  background: rgba(255, 120, 120, 0.06);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.cut-picks__header { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 14px; }
+.cut-picks ul { list-style: none; margin: 8px 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.cut-picks li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px 3px 10px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  font-size: 13px;
+}
+.cut-picks li button {
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 6px;
+  cursor: pointer;
+}
+.cut-picks li button:hover { color: var(--text); }
+.cut-picks .field__hint, .cut-picks__tip { margin: 0; }
+
+/* ---- Game plan folding and section links (small screens) ------------------ */
+.deck-plan--foldable p { margin: 0; }
+.deck-plan__more { display: none; font-size: 13px; margin-top: 4px; }
+.deck-jump { display: none; }
+
+@media (max-width: 768px) {
+  /* The deck list comes right after the header; stats and the guide follow it. */
+  .deck-result { display: flex; flex-direction: column; }
+  .deck-result__header { order: 0; }
+  .deck-jump { order: 1; }
+  .deck-result__body { order: 2; }
+  .deck-result__diff { order: 3; margin-top: 20px; }
+  .deck-result__guide { order: 4; margin-top: 20px; }
+  .deck-result__stats { order: 5; }
+
+  /* A compact header: small commander art beside the name instead of a full card. */
+  .deck-result__header {
+    flex-direction: row;
+    align-items: flex-start;
+    text-align: left;
+    gap: 14px;
+    padding-bottom: 14px;
+    margin-bottom: 0;
+  }
+  .commander-header { align-items: stretch; gap: 6px; }
+  .commander-header h2 { font-size: 19px; }
+  .commander-showcase { flex-direction: column; gap: 6px; }
+  .commander-image { width: min(120px, 30vw); }
+  .commander-image--secondary { width: min(96px, 24vw); }
+  .deck-plan--foldable:not(.deck-plan--open) p {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .deck-plan__more { display: inline; }
+
+  .deck-jump {
+    display: flex;
+    gap: 6px;
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    margin: 0 -16px 14px;
+    padding: 8px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .deck-jump a {
+    flex: 1;
+    text-align: center;
+    padding: 7px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    text-decoration: none;
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .deck-jump a:active { background: var(--accent-soft); }
+  #deck-cards, #deck-revamp, #deck-guide, #deck-stats, #deck-replacements { scroll-margin-top: 60px; }
+
+  /* minmax(0, 1fr): a plain 1fr column grows to fit the longest card name and runs off the screen. */
+  .deck-result__body { grid-template-columns: minmax(0, 1fr); }
+  .deck-list { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .deck-meta__bracket { display: none; }
+  .card-stack-item { padding-left: 66px; }
+  .card-stack-item:last-child { min-height: 84px; }
+  .card-stack-media, .card-stack-media .card-container { width: 56px; }
+  .card-label { padding: 4px 6px; }
+  .card-label__name { white-space: normal; overflow: visible; line-height: 1.3; }
+  .card-stack-item:hover .card-container { transform: none; }
+  .card-stack-item:hover .card-label { transform: none; }
+}

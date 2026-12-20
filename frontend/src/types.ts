@@ -94,6 +94,8 @@ export interface RevampDeckPayload extends Omit<BuildDeckPayload, 'budget'> {
   previous_version: number;
   previous_decklist: MagicCard[];
   change_request: string;
+  /** Cards picked to cut in the deck view; the server cuts them like "cut X". */
+  selected_cuts?: string[];
   plan?: DeckPlan | null;
 }
 

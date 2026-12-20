@@ -1356,6 +1356,31 @@ async def test_revamp_removes_cards_the_user_asked_to_cut_even_if_the_model_kept
     assert set(result.plan.cut_cards) == {"Deck Card 5", "Deck Card 6", "Deck Card 9"}
 
 
+@pytest.mark.asyncio
+async def test_cards_picked_in_the_deck_view_are_cut_like_named_cuts():
+    from app.models.schemas import DeckPlan
+
+    llm = _SwapLLM([_swap("Deck Card 9", "Card 71")])
+    builder = DeckBuilder(_PricedScryfall(), _StubEDHRec(), llm)
+    result = await builder.revamp(
+        RevampDeckRequest(
+            commander="Atraxa",
+            bracket=3,
+            previous_decklist=_own_deck(),
+            change_request="add more draw",
+            # Any spelling of a deck card; names not in the deck are ignored. A kept
+            # (reverted-in) card the user picks is no longer locked.
+            selected_cuts=["deck card 5", "Deck Card 6", "Not In Deck"],
+            plan=DeckPlan(strategy="Artifacts.", kept_cards=["Deck Card 6"]),
+        )
+    )
+    assert llm.kwargs["requested_cuts"] == ["Deck Card 5", "Deck Card 6"]
+    names = {c.name for c in result.decklist}
+    assert {"Deck Card 5", "Deck Card 6"}.isdisjoint(names)
+    assert sum(c.count for c in result.decklist) == 99
+    assert {"Deck Card 5", "Deck Card 6"} <= set(result.plan.cut_cards)
+
+
 def test_requested_cuts_reads_removal_wording():
     from app.services.revision_rules import _requested_cuts
 

@@ -198,6 +198,7 @@ export default function App(): React.ReactElement {
   });
   const changeRequestDraft = useRef<string>(saved.changeRequest);
   const revampBudgetDraft = useRef<string>(saved.revampBudget);
+  const selectedCutsDraft = useRef<string[]>(saved.selectedCuts);
   // The build/revision request in flight; aborted when the page is closed or reloaded.
   const inFlight = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -238,6 +239,7 @@ export default function App(): React.ReactElement {
       previousLibrary: current.previousLibraryForCurrentDeck,
       changeRequest: changeRequestDraft.current,
       revampBudget: revampBudgetDraft.current,
+      selectedCuts: selectedCutsDraft.current,
     });
   }
 
@@ -276,6 +278,11 @@ export default function App(): React.ReactElement {
     persist();
   }
 
+  function handleSelectedCutsDraft(names: string[]): void {
+    selectedCutsDraft.current = names;
+    persist();
+  }
+
   function switchWorkflow(mode: DeckFormMode): void {
     /** Show the other form with whatever was last typed into it. */
     if (mode === workflow) return;
@@ -301,6 +308,8 @@ export default function App(): React.ReactElement {
     const controller = startRequest();
     try {
       const result = await buildDeck({ ...values, ...rulesLists }, { signal: controller.signal });
+      // Scroll past the form to the new deck (it has no replacements, so the deck's top).
+      scrollToReplacements.current = true;
       setNewDeck(result);
       setPreviousLibraryForCurrentDeck(null);
       setSession({ mode: 'build', values });
@@ -361,6 +370,7 @@ export default function App(): React.ReactElement {
     changeRequest: string,
     turnstileToken?: string,
     upgradeBudget?: number,
+    selectedCuts?: string[],
   ): Promise<boolean> {
     /** Revamp the currently displayed deck into the next numbered version. */
     if (!newDeck || !session) return false;
@@ -381,6 +391,7 @@ export default function App(): React.ReactElement {
         previous_decklist: toCompactDecklistPayload(newDeck.decklist),
         change_request: changeRequest,
         upgrade_budget: upgradeBudget,
+        selected_cuts: selectedCuts?.length ? selectedCuts : undefined,
         plan: newDeck.plan ?? undefined,
       };
       const result = await revampDeck(basePayload, { signal: controller.signal });
@@ -472,6 +483,8 @@ export default function App(): React.ReactElement {
             onChangeRequestDraft={handleChangeRequestDraft}
             initialRevampBudget={revampBudgetDraft.current}
             onRevampBudgetDraft={handleRevampBudgetDraft}
+            initialSelectedCuts={selectedCutsDraft.current}
+            onSelectedCutsDraft={handleSelectedCutsDraft}
           />
         )}
       </main>

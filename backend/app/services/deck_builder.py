@@ -295,6 +295,7 @@ class DeckBuilder:
                 (card.name.strip().lower(), int(card.count or 1)) for card in request.previous_decklist
             ),
             "change_request": (request.change_request or "").strip(),
+            "selected_cuts": sorted(name.strip().lower() for name in request.selected_cuts),
             "upgrade_budget": request.upgrade_budget,
             "plan": request.plan.model_dump() if request.plan else None,
         }
@@ -923,14 +924,26 @@ class DeckBuilder:
         # Cards the user brought back by reverting a swap stay in the deck, unless this
         # change request names one of them (then the user is asking about it directly).
         kept_cards = _kept_cards(prior_plan, request.previous_decklist)
-        locked = {name for name in kept_cards if not _mentions(change_request, name)}
+        # Cards picked to cut in the deck view, in the deck's spelling.
+        deck_names = {card.name.strip().lower(): card.name for card in request.previous_decklist}
+        selected_cuts = [
+            deck_names[key]
+            for key in dict.fromkeys(name.strip().lower() for name in request.selected_cuts)
+            if key in deck_names
+        ]
+        selected_keys = {name.lower() for name in selected_cuts}
+        locked = {
+            name
+            for name in kept_cards
+            if not _mentions(change_request, name) and name.lower() not in selected_keys
+        }
         # Cards the user took out earlier (or whose swap they reverted) stay out, unless
         # this request names them.
         prior_cut = list(prior_plan.cut_cards) if prior_plan else []
         cut_block = {name.strip().lower() for name in prior_cut if not _mentions(change_request, name)}
-        requested_cuts = _requested_cuts(
+        requested_cuts = list(dict.fromkeys(selected_cuts + _requested_cuts(
             change_request, [card.name for card in request.previous_decklist]
-        )
+        )))
         current_total: Optional[float] = None
         if budget is not None:
             priced = [card.model_copy() for card in request.previous_decklist]
