@@ -88,7 +88,11 @@ describe('DeckResult', () => {
     });
 
     render(<DeckResult deck={makeDeck()} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
-    await user.click(screen.getByRole('button', { name: /copy decklist/i }));
+    const copy = screen.getByRole('button', { name: 'Copy decklist (12 cards)' });
+    // In the revamp panel, which stays beside the list while scrolling - not up in the header.
+    expect(copy.closest('aside')).toContainElement(screen.getByRole('heading', { name: 'Revamp this deck' }));
+    expect(copy.closest('header')).toBeNull();
+    await user.click(copy);
 
     expect(writeText).toHaveBeenCalledTimes(1);
     const text = writeText.mock.calls[0][0];

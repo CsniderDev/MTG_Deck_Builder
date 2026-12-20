@@ -241,11 +241,6 @@ export default function DeckResult({
               </button>
             </div>
           )}
-          <div className="deck-actions">
-            <button type="button" className="primary" onClick={handleCopy}>
-              {copied ? 'Copied!' : 'Copy decklist'}
-            </button>
-          </div>
         </div>
       </header>
 
@@ -308,6 +303,10 @@ export default function DeckResult({
         </div>
 
         <aside className="deck-explanation">
+          {/* Here rather than in the header: the panel stays in view beside the list as you scroll. */}
+          <button type="button" className="secondary deck-copy" onClick={handleCopy} aria-live="polite">
+            {copied ? '\u2713 Copied!' : `Copy decklist (${totalCards} cards)`}
+          </button>
           {deck.plan?.budget != null && (
             <p className="deck-plan">
               <strong>Budget:</strong> ${deck.plan.budget.toFixed(2)} cap on the 99 (kept on every revision)
