@@ -390,6 +390,18 @@ export default function DeckResult({
           </form>
         </aside>
       </div>
+
+      {deck.notes?.length > 0 && (
+        // Last on the page and closed: the notes are details of how the deck was put together.
+        <details className="notes deck-result__notes">
+          <summary>Build notes ({deck.notes.length})</summary>
+          <ul>
+            {deck.notes.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
+        </details>
+      )}
     </section>
   );
 }

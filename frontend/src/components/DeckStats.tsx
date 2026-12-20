@@ -249,16 +249,6 @@ export default function DeckStats({ deck }: DeckStatsProps): React.ReactElement 
           {renderLegend(filteredManaProductionData)}
         </div>
       </div>
-      {deck.notes?.length > 0 && (
-        <details className="notes" open>
-          <summary>Build notes ({deck.notes.length})</summary>
-          <ul>
-            {deck.notes.map((note, idx) => (
-              <li key={idx}>{note}</li>
-            ))}
-          </ul>
-        </details>
-      )}
     </section>
   );
 }

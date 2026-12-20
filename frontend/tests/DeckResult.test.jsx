@@ -65,6 +65,11 @@ describe('DeckResult', () => {
   it('renders each note', () => {
     render(<DeckResult deck={makeDeck()} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);
     expect(screen.getByText(/Padded 90 basic lands/)).toBeInTheDocument();
+    // Collapsed, and after the deck list and revamp panel.
+    const notes = screen.getByText('Build notes (1)').closest('details');
+    expect(notes).not.toHaveAttribute('open');
+    const revamp = screen.getByRole('heading', { name: 'Revamp this deck' });
+    expect(revamp.compareDocumentPosition(notes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('renders multi-paragraph explanation', () => {
