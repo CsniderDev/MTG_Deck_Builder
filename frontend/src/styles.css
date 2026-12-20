@@ -668,6 +668,84 @@ button.secondary:hover:not(:disabled) { background: var(--panel-3); }
   letter-spacing: 0.07em;
 }
 .deck-guide__hand { border-left: 3px solid var(--accent); }
+.deck-guide__wins-block { margin-bottom: 18px; }
+.deck-guide__wins {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  gap: 12px;
+}
+.deck-guide__win {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.deck-guide__win-art { flex: none; width: 92px; }
+.deck-guide__win-art .card-container { width: 92px; }
+.deck-guide__win-body { min-width: 0; flex: 1; }
+.deck-guide__win-body h4 { margin: 0 0 6px; font-size: 15.5px; font-weight: 700; color: var(--accent); }
+.deck-guide__win-body p:last-child { margin-bottom: 0; }
+.deck-guide__quote {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border-strong);
+  background: var(--panel);
+  border-radius: 0 8px 8px 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  font-style: italic;
+  color: var(--text);
+}
+.deck-guide__quote-label {
+  display: block;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.deck-guide__more {
+  margin-top: 12px;
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.deck-guide__more:hover { border-color: var(--accent); }
+.deck-guide__fuel { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+.deck-guide__fuel-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+.deck-guide__fuel ul { display: contents; list-style: none; }
+.deck-guide__fuel li {
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+@media (max-width: 768px) {
+  .deck-guide { padding: 14px; }
+  .deck-guide__win { padding: 12px; gap: 12px; }
+  .deck-guide__win-art, .deck-guide__win-art .card-container { width: 68px; }
+}
 /* ---- Cutting cards from the list ------------------------------------------ */
 .card-label__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cut-toggle {
@@ -801,3 +879,17 @@ button.secondary:hover:not(:disabled) { background: var(--panel-3); }
   .card-stack-item:hover .card-container { transform: none; }
   .card-stack-item:hover .card-label { transform: none; }
 }
+
+/* Card names in the guide's text: highlighted; hover, focus or tap shows the card. */
+.card-mention {
+  font-weight: 600;
+  color: var(--text);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  padding: 0 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  cursor: help;
+  border-bottom: 1px dotted rgba(122, 162, 255, 0.6);
+}
+.card-mention:hover, .card-mention:focus-visible { background: rgba(122, 162, 255, 0.28); outline: none; }

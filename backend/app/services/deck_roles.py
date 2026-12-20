@@ -320,12 +320,18 @@ _SENTENCE_RE = re.compile(r"(?<=[.!])\s+|\n+| // ")
 def winning_clause(oracle_text: Optional[str]) -> str:
     """The sentence of a card's rules text that wins or deals the damage ("" if none)."""
     text = _REMINDER_RE.sub("", oracle_text or "")
+    previous = ""
     for sentence in _SENTENCE_RE.split(text):
-        sentence = " ".join(sentence.split())
+        # Modal cards list their modes as bullets ("\u2022 Deals 2 damage...").
+        sentence = " ".join(sentence.split()).lstrip("\u2022-\u2014 ").strip()
         if sentence and (
             any(regex.search(sentence) for regex in _FINISHER_RES) or takes_extra_turn(sentence)
         ):
-            return sentence if len(sentence) <= 220 else sentence[:217].rstrip() + "..."
+            # "Otherwise, each opponent loses 1 life." only makes sense after its condition.
+            if previous and re.match(r"(?:otherwise|then|if you do)\b", sentence, re.I):
+                sentence = f"{previous} {sentence}"
+            return sentence if len(sentence) <= 260 else sentence[:257].rstrip() + "..."
+        previous = sentence
     return ""
 
 

@@ -252,10 +252,17 @@ drain) and `fuel_report` counts it in the rest of the deck against a minimum (`W
 Sagas, 12 counter cards...). The pool tags it (`[needs Sagas]`) and always shows finishers' rules text. After the
 picks are trimmed, `assemble_deck` drops a finisher that isn't on-theme when its fuel falls short (a "Left out
 finisher(s)" note with the counts) and the filler puts on-theme finishers first. The selection returns
-`win_conditions` (card + how) and a `win_summary`; `_win_conditions_text` writes "How this deck wins:" with only
-finishers whose fuel the final deck supplies (others get a "Not counted as win conditions" note), using the
-model's reason unless it is missing or vague (`VAGUE_WIN_RE`: overwhelm, massive, relentless...), in which case
-it quotes the card's `winning_clause`, plus "This deck has 15 Sagas to power it". `_concrete_strategy` replaces a
+`win_conditions` (card + how) and a `win_summary`; `_win_conditions` (via `deck_guide.find_win_conditions`)
+keeps only finishers whose fuel the final deck supplies (others get a "Not counted as win conditions" note) as
+`DeckGuide.win_conditions` (`WinCondition`: card, `how` = the model's reason unless missing or vague
+(`VAGUE_WIN_RE`: overwhelm, massive, relentless...; a leading card name becomes "It"), else `quote` = the card's
+`winning_clause` (bullets stripped; an "Otherwise..." sentence keeps the one before it), and `fuel`, e.g.
+"15 Sagas"). Revisions fill it the same way without model reasons. The frontend shows them as cards under "How
+this deck wins" (first 6, then "Show all"); the explanation no longer carries them as text, and `DeckGuide.tsx`
+(`splitLegacyWins`) turns the old text list of decks saved before this into cards. Card names in the guide's
+text (overview, stages, opening hand, win reasons) are highlighted by `CardMentions.tsx` (`buildCardIndex`:
+full names, DFC front faces and legendary short names of 5+ letters like "Caesar", whole words only); hover,
+focus or tap shows the card with `MagicCard`'s `PreviewImage`. `_concrete_strategy` replaces a
 vague win sentence in the game plan with the win summary (or the win conditions' names). The model's prose
 leaves finishers out. Without this the model picked famous generic finishers (Craterhoof in a 15-creature Saga
 deck) and explained them as "overwhelming opponents".

@@ -30,12 +30,23 @@ export interface DeckResponse {
   revision?: boolean;
 }
 
+export interface WinCondition {
+  card: string;
+  /** Why it wins in this deck; empty when the model's reason was missing or vague. */
+  how: string;
+  /** The card's own winning rules text, shown when there's no usable reason. */
+  quote: string;
+  /** What the deck supplies it, e.g. "14 Sagas". */
+  fuel: string;
+}
+
 export interface DeckGuide {
   overview: string;
   early_game: string;
   mid_game: string;
   late_game: string;
   opening_hand: string;
+  win_conditions?: WinCondition[];
   source: DeckSource;
 }
 

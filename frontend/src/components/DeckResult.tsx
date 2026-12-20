@@ -348,7 +348,7 @@ export default function DeckResult({
               </div>
             ) : (
               <p className="field__hint cut-picks__tip">
-                Tip: tap {'\u2715'} next to a card in the list to cut it.
+                Tip: use {'\u2715'} next to a card in the list to cut it.
               </p>
             )}
             <BudgetField

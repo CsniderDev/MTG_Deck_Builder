@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from ..models.schemas import DeckGuide, MagicCard
+from ..models.schemas import DeckGuide, MagicCard, WinCondition
 from .deck_roles import (
     JOB_LABELS,
     JOB_ROLES,
@@ -28,6 +28,7 @@ from .deck_roles import (
     fuel_report,
     jobs_of,
     mana_value,
+    winning_clause,
 )
 
 HAND_SIZE = 7
@@ -119,18 +120,58 @@ def deck_facts(
     )
 
 
-def powered_finishers(decklist: Iterable[MagicCard], colors: int) -> list[str]:
-    """Finishers in the deck whose fuel the rest of the deck supplies (the build's check)."""
+def _without_name_lead(how: str, name: str) -> str:
+    """'Tinybones, Pocket Nuisance deals...' -> 'It deals...': the card's name is the heading."""
+    for lead in dict.fromkeys((name, name.split(",")[0], name.split(" // ")[0])):
+        if lead and how.lower().startswith(lead.lower() + " "):
+            return "It " + how[len(lead) + 1:]
+    return how
+
+
+def find_win_conditions(
+    decklist: Iterable[MagicCard], colors: int, reasons: Optional[dict[str, str]] = None
+) -> tuple[list[WinCondition], list[str]]:
+    """The deck's win conditions: finishers (and cards the model named) the deck can power.
+
+    A card counts when the rest of the deck supplies what it runs on (Sagas for Narci,
+    +1/+1 counters for Simic Ascendancy...). Each gets the model's reason (``reasons``,
+    by lowercase name) unless it's missing or vague ("overwhelms opponents"); then the
+    card's own winning rules text is quoted instead. Returns the win conditions and
+    "Name (what's missing)" for finishers the deck can't power.
+    """
+    reasons = reasons or {}
     cards = list(decklist)
-    names = []
-    for card in cards:
+    entries = deck_entries(cards)
+    wins: list[WinCondition] = []
+    unpowered: list[str] = []
+    for index, card in enumerate(cards):
         data = card.model_dump()
-        if "finisher" not in jobs_of(data):
+        key = card.name.lower()
+        if key not in reasons and "finisher" not in jobs_of(data):
             continue
-        others = deck_entries([c for c in cards if c is not card])
-        if fuel_report(finisher_fuels(card_text(data)), others, colors)[0]:
-            names.append(card.name)
-    return names
+        text = card_text(data)
+        fits, facts = fuel_report(finisher_fuels(text), entries[:index] + entries[index + 1:], colors)
+        if not fits:
+            unpowered.append(f"{card.name} ({', '.join(facts)})")
+            continue
+        how = " ".join(reasons.get(key, "").split())
+        quote = ""
+        if not how or VAGUE_WIN_RE.search(how):
+            how, quote = "", winning_clause(text)
+        if not (how or quote):
+            continue
+        if how:
+            how = _without_name_lead(how, card.name)
+            how = how[0].upper() + how[1:]
+            if not how.endswith((".", "!", '"')):
+                how += "."
+        wins.append(WinCondition(card=card.name, how=how, quote=quote, fuel=", ".join(facts)))
+    return wins, unpowered
+
+
+def powered_finishers(decklist: Iterable[MagicCard], colors: int) -> list[str]:
+    """Names of the finishers the deck can power (see ``find_win_conditions``)."""
+    return [win.card for win in find_win_conditions(decklist, colors)[0]]
 
 
 def _hypergeom_at_least(successes: int, population: int, draws: int, at_least: int) -> float:

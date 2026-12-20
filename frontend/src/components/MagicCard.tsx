@@ -7,7 +7,7 @@ interface MagicCardProps {
 }
 
 /** Resolve a single-faced or front-face image URL for a requested size. */
-function imageUrl(card: MagicCard, size: keyof ScryfallImageUris): string {
+export function imageUrl(card: MagicCard, size: keyof ScryfallImageUris): string {
   if (card.image_uris) {
     return card.image_uris[size] || '';
   }

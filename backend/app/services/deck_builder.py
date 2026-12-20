@@ -29,6 +29,7 @@ from ..models.schemas import (
     DeckSubstitution,
     MagicCard,
     RevampDeckRequest,
+    WinCondition,
 )
 from .budget import (
     add_card_cap,
@@ -68,20 +69,14 @@ from .concept_sources import (
     research_entries,
     theme_names,
 )
-from .deck_guide import clean_guide, deck_facts, facts_text, fallback_guide, powered_finishers
+from .deck_guide import clean_guide, deck_facts, facts_text, fallback_guide, find_win_conditions
 from .deck_roles import (
     JOB_ROLES,
     commander_jobs as _commander_jobs,
     credit_commander,
     deck_shape_note,
     VAGUE_WIN_RE,
-    card_text,
-    deck_entries,
     default_targets,
-    finisher_fuels,
-    fuel_report,
-    jobs_of,
-    winning_clause,
     role_counts,
     role_tally,
 )
@@ -519,12 +514,11 @@ class DeckBuilder:
                 "those cards and more for the theme."
             )
         notes.append(deck_shape_note(decklist, _shape_targets(decklist, targets, deck_size), request.bracket))
-        win_text, win_names = "", []
+        wins: list[WinCondition] = []
         if has_prompt:
-            win_text, win_names, win_notes = _win_conditions_text(
-                win_conditions, pool, decklist, len(identity & set("WUBRG"))
-            )
+            wins, win_notes = _win_conditions(win_conditions, pool, decklist, len(identity & set("WUBRG")))
             notes.extend(win_notes)
+        win_names = [win.card for win in wins]
         strategy = (
             _concrete_strategy(str(plan.get("strategy") or ""), win_summary, win_names) if has_prompt else ""
         )
@@ -532,12 +526,10 @@ class DeckBuilder:
         # explanation (the selection's own explanation is the fallback).
         guide = await self._deck_guide(
             command_zone, command_cards, request.bracket, request.prompt, strategy, decklist,
-            win_names, explain_wins=False,
+            wins, explain_wins=False,
         )
         if guide.source == "llm" and guide.overview:
             explanation = guide.overview
-        if win_text:
-            explanation = f"{explanation}\n\n{win_text}"
         stages["assemble+finish"] = time.monotonic()
         _log_stage_times("Build", started, stages)
         response = DeckResponse(
@@ -726,7 +718,7 @@ class DeckBuilder:
             ctx.concept,
             ctx.plan_strategy,
             decklist,
-            powered_finishers(decklist, colors),
+            find_win_conditions(decklist, colors)[0],
             use_llm=llm_result is not None,
         )
         mark("guide")
@@ -786,7 +778,7 @@ class DeckBuilder:
         concept: str,
         strategy: str,
         decklist: list[MagicCard],
-        win_conditions: Iterable[str] = (),
+        win_conditions: Iterable[WinCondition] = (),
         explain_wins: bool = True,
         use_llm: bool = True,
     ) -> DeckGuide:
@@ -795,19 +787,22 @@ class DeckBuilder:
         The LLM writes it from the deck's facts (``deck_guide``); without the LLM, or if
         it fails, the guide is written from the facts in code.
         """
-        facts = deck_facts(decklist, command_cards, win_conditions)
+        wins = list(win_conditions)
+        facts = deck_facts(decklist, command_cards, [win.card for win in wins])
         fallback = fallback_guide(facts, strategy)
-        if not (use_llm and self._llm.enabled):
-            return fallback
-        raw = await self._llm.write_guide(
-            commander=command_zone,
-            bracket=bracket,
-            concept=concept,
-            strategy=strategy,
-            facts=facts_text(facts),
-            explain_wins=explain_wins,
-        )
-        return clean_guide(raw, fallback)
+        if use_llm and self._llm.enabled:
+            raw = await self._llm.write_guide(
+                commander=command_zone,
+                bracket=bracket,
+                concept=concept,
+                strategy=strategy,
+                facts=facts_text(facts),
+                explain_wins=explain_wins,
+            )
+            guide = clean_guide(raw, fallback)
+        else:
+            guide = fallback
+        return guide.model_copy(update={"win_conditions": wins})
 
     async def _apply_revision_with_retry(
         self,
@@ -1676,16 +1671,11 @@ def _exploration_note(pool: CardPool, decklist: list[MagicCard]) -> list[str]:
     return [f"Beyond the usual staples: {'; '.join(parts)}."] if parts else []
 
 
-def _win_conditions_text(
+def _win_conditions(
     raw: Any, pool: CardPool, decklist: list[MagicCard], colors: int
-) -> tuple[str, list[str], list[str]]:
-    """'How this deck wins:' - only finishers the deck can actually power, each with a reason.
-
-    A finisher counts when the rest of the deck supplies what it runs on (Sagas for
-    Narci, +1/+1 counters for Simic Ascendancy...); its line gives the model's reason,
-    or the card's own winning rules text when that reason is missing or vague
-    ("overwhelms opponents"), plus the deck's count of its fuel. Returns the text, the
-    win conditions' names and notes on finishers that didn't qualify.
+) -> tuple[list[WinCondition], list[str]]:
+    """The build's win conditions: the selection's ``win_conditions`` (pool number + how)
+    checked by ``find_win_conditions``, plus a note on finishers the deck can't power.
     """
     reasons: dict[str, str] = {}
     if isinstance(raw, list):
@@ -1696,32 +1686,7 @@ def _win_conditions_text(
             how = " ".join(str(entry.get("how") or "").split())[:300]
             if card is not None and how and card.key not in reasons:
                 reasons[card.key] = how
-    lines: list[str] = []
-    names: list[str] = []
-    unpowered: list[str] = []
-    entries = deck_entries(decklist)
-    for index, card in enumerate(decklist):
-        data = card.model_dump()
-        key = card.name.lower()
-        if key not in reasons and "finisher" not in jobs_of(data):
-            continue
-        text = card_text(data)
-        others = entries[:index] + entries[index + 1:]
-        fits, facts = fuel_report(finisher_fuels(text), others, colors)
-        if not fits:
-            unpowered.append(f"{card.name} ({', '.join(facts)})")
-            continue
-        clause = winning_clause(text)
-        how = reasons.get(key, "")
-        if not how or VAGUE_WIN_RE.search(how):
-            how = f'its rules text: "{clause}"' if clause else ""
-        if not how:
-            continue
-        line = f"{card.name}: {how}" + ("" if how.endswith((".", "!", '"')) else ".")
-        if facts:
-            line += f" This deck has {', '.join(facts)} to power it."
-        lines.append(line)
-        names.append(card.name)
+    wins, unpowered = find_win_conditions(decklist, colors, reasons)
     notes = (
         [
             "Not counted as win conditions - the deck doesn't supply what they need: "
@@ -1730,9 +1695,7 @@ def _win_conditions_text(
         if unpowered
         else []
     )
-    if not lines:
-        return "", [], notes
-    return "How this deck wins:\n" + "\n".join(lines), names, notes
+    return wins, notes
 
 
 _SENTENCES_RE = re.compile(r"(?<=[.!?])\s+")

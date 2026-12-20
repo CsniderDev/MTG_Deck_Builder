@@ -109,6 +109,18 @@ class RevampDeckRequest(BaseModel):
     plan: Optional[DeckPlan] = None
 
 
+class WinCondition(BaseModel):
+    """A card the deck wins with, and why it works in THIS deck."""
+
+    card: str
+    # The model's explanation; empty when it was missing or vague.
+    how: str = ""
+    # The card's own winning rules text, used when there is no usable explanation.
+    quote: str = ""
+    # What the rest of the deck supplies it, e.g. "14 Sagas".
+    fuel: str = ""
+
+
 class DeckGuide(BaseModel):
     """How to play the finished deck, written for players new to Commander."""
 
@@ -117,6 +129,8 @@ class DeckGuide(BaseModel):
     mid_game: str = ""
     late_game: str = ""
     opening_hand: str = ""
+    # Finishers whose fuel the final deck supplies, each with a checked reason.
+    win_conditions: list[WinCondition] = Field(default_factory=list)
     source: Literal["llm", "heuristic"] = "heuristic"
 
 

@@ -218,6 +218,96 @@ describe('DeckResult', () => {
     expect(screen.queryByRole('heading', { name: 'Explanation' })).not.toBeInTheDocument();
   });
 
+  it('lays out the win conditions as cards', () => {
+    const wins = [
+      { card: 'Exsanguinate', how: '', quote: 'Each opponent loses X life.', fuel: '' },
+      { card: 'Narci, Fable Singer', how: 'Each finished Saga drains every opponent.', quote: '', fuel: '14 Sagas' },
+    ];
+    render(
+      <DeckResult
+        deck={makeDeck({ explanation: 'Build overview.', guide: { ...guide, win_conditions: wins } })}
+        onRevamp={() => {}}
+        onRevertSubstitution={() => {}}
+        revamping={false}
+      />,
+    );
+    const list = screen.getByRole('list', { name: 'Win conditions' });
+    const items = [...list.querySelectorAll(':scope > li')];
+    expect(within(items[0]).getByRole('heading', { name: 'Exsanguinate' })).toBeInTheDocument();
+    expect(within(items[0]).getByText('Each opponent loses X life.')).toBeInTheDocument();
+    expect(within(items[1]).getByRole('list', { name: 'What powers Narci, Fable Singer' })).toHaveTextContent('14 Sagas');
+  });
+
+  it('highlights deck cards named in the guide and shows the card on hover', async () => {
+    const user = userEvent.setup();
+    const deck = makeDeck({
+      decklist: [
+        { name: 'Sol Ring', count: 1, category: 'Ramp', image_uris: { normal: 'sol.jpg', large: 'sol-large.jpg' } },
+        { name: 'Arcane Signet', count: 1, category: 'Ramp' },
+      ],
+      explanation: 'Atraxa leads; cast Sol Ring or arcane signet early. Solitude is not in the deck.',
+      guide,
+    });
+    const { container } = render(
+      <DeckResult deck={deck} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />,
+    );
+    const overview = container.querySelector('.deck-guide__overview');
+    const mentions = [...overview.querySelectorAll('.card-mention')].map((el) => el.textContent);
+    // The commander by its short name, any capitalisation; never part of a longer word.
+    expect(mentions).toEqual(['Atraxa', 'Sol Ring', 'arcane signet']);
+
+    await user.hover(within(overview).getByText('Sol Ring'));
+    expect(document.querySelector('.card-hover-preview img')).toHaveAttribute('alt', 'Sol Ring');
+  });
+
+  it("highlights other cards in a win condition's reason, not its own name", () => {
+    const wins = [{ card: 'Sol Ring', how: 'Sol Ring pays for Arcane Signet.', quote: '', fuel: '' }];
+    render(
+      <DeckResult
+        deck={makeDeck({ guide: { ...guide, win_conditions: wins } })}
+        onRevamp={() => {}}
+        onRevertSubstitution={() => {}}
+        revamping={false}
+      />,
+    );
+    const item = screen.getByRole('list', { name: 'Win conditions' }).querySelector(':scope > li');
+    expect([...item.querySelectorAll('.card-mention')].map((el) => el.textContent)).toEqual(['Arcane Signet']);
+  });
+
+  it('shows six win conditions until "Show all" is clicked', async () => {
+    const user = userEvent.setup();
+    const wins = Array.from({ length: 8 }, (_, i) => ({ card: `Finisher ${i}`, how: 'Drains.', quote: '', fuel: '' }));
+    render(
+      <DeckResult
+        deck={makeDeck({ guide: { ...guide, win_conditions: wins } })}
+        onRevamp={() => {}}
+        onRevertSubstitution={() => {}}
+        revamping={false}
+      />,
+    );
+    const list = screen.getByRole('list', { name: 'Win conditions' });
+    expect(list.querySelectorAll(':scope > li')).toHaveLength(6);
+    await user.click(screen.getByRole('button', { name: 'Show all 8 win conditions' }));
+    expect(list.querySelectorAll(':scope > li')).toHaveLength(8);
+  });
+
+  it('turns the plain-text win list of an older saved deck into cards', () => {
+    const explanation =
+      'Build overview.\n\nHow this deck wins:\n' +
+      'Exsanguinate: its rules text: "Each opponent loses X life."\n' +
+      'Narci, Fable Singer: Each finished Saga drains every opponent. This deck has 14 Sagas to power it.';
+    render(
+      <DeckResult deck={makeDeck({ explanation, guide })} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />,
+    );
+    expect(screen.getByText('Build overview.')).toBeInTheDocument();
+    expect(screen.queryByText(/How this deck wins:/)).not.toBeInTheDocument();
+    const items = [...screen.getByRole('list', { name: 'Win conditions' }).querySelectorAll(':scope > li')];
+    expect(items).toHaveLength(2);
+    expect(within(items[0]).getByText('Each opponent loses X life.')).toBeInTheDocument();
+    expect(within(items[1]).getByText('Each finished Saga drains every opponent.')).toBeInTheDocument();
+    expect(within(items[1]).getByText('14 Sagas')).toBeInTheDocument();
+  });
+
   it('shows what changed and the whole-deck overview after a revision', () => {
     const deck = makeDeck({ version: 2, revision: true, explanation: 'Swapped in more removal.', guide });
     render(<DeckResult deck={deck} onRevamp={() => {}} onRevertSubstitution={() => {}} revamping={false} />);

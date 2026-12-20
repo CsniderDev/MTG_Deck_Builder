@@ -441,7 +441,8 @@ def _deck_card(name, text, type_line="Enchantment", count=1):
 
 
 def test_win_conditions_need_their_fuel_and_a_concrete_reason():
-    from app.services.deck_builder import _win_conditions_text
+    from app.services.deck_builder import _win_conditions
+    from app.models.schemas import WinCondition
 
     pool = _saga_pool()
     deck = [
@@ -458,20 +459,38 @@ def test_win_conditions_need_their_fuel_and_a_concrete_reason():
         {"card": 9999, "how": "Unknown pool number."},
         "junk",
     ]
-    text, names, notes = _win_conditions_text(raw, pool, deck, colors=3)
-    assert text == (
-        "How this deck wins:\n"
-        "Narci, Fable Singer: Each finished Saga drains every opponent. This deck has 14 Sagas to power it.\n"
-        'Exsanguinate: its rules text: "Each opponent loses X life."\n'
-        'Torment: its rules text: "Each opponent loses 3 life."'
-    )
-    assert names == ["Narci, Fable Singer", "Exsanguinate", "Torment"]
+    wins, notes = _win_conditions(raw, pool, deck, colors=3)
+    assert wins == [
+        WinCondition(card="Narci, Fable Singer", how="Each finished Saga drains every opponent.", fuel="14 Sagas"),
+        # A vague reason is replaced by the card's own rules text.
+        WinCondition(card="Exsanguinate", quote="Each opponent loses X life."),
+        WinCondition(card="Torment", quote="Each opponent loses 3 life."),
+    ]
     # Simic Ascendancy has no +1/+1 counter cards to feed it: not called a win condition.
     assert notes == [
         "Not counted as win conditions - the deck doesn't supply what they need: "
         "Simic Ascendancy (0 cards that put +1/+1 counters (12+ needed))."
     ]
-    assert _win_conditions_text(None, pool, [_deck_card("Saga", "", "Enchantment - Saga")], 3) == ("", [], [])
+    assert _win_conditions(None, pool, [_deck_card("Saga", "", "Enchantment - Saga")], 3) == ([], [])
+
+
+def test_win_condition_text_is_cleaned_up():
+    from app.services.deck_guide import find_win_conditions
+
+    deck = [
+        _deck_card("Tinybones, Pocket Nuisance", "Each opponent loses 1 life.", "Legendary Creature"),
+        _deck_card(
+            "Fiery Confluence",
+            "Choose three. You may choose the same mode more than once.\n\u2022 Fiery Confluence deals 2 damage to each opponent.",
+            "Sorcery",
+        ),
+    ]
+    reasons = {"tinybones, pocket nuisance": "tinybones, Pocket Nuisance deals direct damage each turn"}
+    wins, _ = find_win_conditions(deck, 3, reasons)
+    # The card's name is the heading, so a reason that starts with it reads "It ...".
+    assert wins[0].how == "It deals direct damage each turn."
+    # Modal bullets are dropped from quoted rules text.
+    assert wins[1].quote == "Fiery Confluence deals 2 damage to each opponent."
 
 
 def test_vague_game_plan_gets_the_real_win():
@@ -522,3 +541,16 @@ def test_prompts_ask_for_finishers_that_fit_the_plan(monkeypatch):
         ),
     )
     assert "a finisher must win through this deck's plan" in revamp
+
+
+def test_winning_clause_keeps_the_condition_an_otherwise_clause_depends_on():
+    from app.services.deck_roles import winning_clause
+
+    text = (
+        "Whenever a creature token you control leaves the battlefield, draw a card if it was "
+        "attacking. Otherwise, each opponent loses 1 life."
+    )
+    assert winning_clause(text) == (
+        "Whenever a creature token you control leaves the battlefield, draw a card if it was "
+        "attacking. Otherwise, each opponent loses 1 life."
+    )
