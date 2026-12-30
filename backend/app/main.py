@@ -25,6 +25,8 @@ from .guards import (
     verify_turnstile,
 )
 from .models.schemas import (
+    AdviseDeckRequest,
+    AdviseDeckResponse,
     AutocompleteResponse,
     BannedListResponse,
     BuildDeckRequest,
@@ -280,6 +282,14 @@ async def build_deck(request: Request, payload: BuildDeckRequest) -> DeckRespons
 async def revamp_deck(request: Request, payload: RevampDeckRequest) -> DeckResponse:
     """Revise an existing decklist according to the user's requested changes."""
     return await _guarded_llm_work(request, payload.turnstile_token, "revamp", lambda p: app.state.builder.revamp(p), payload)
+
+
+@app.post("/api/decks/advise", response_model=AdviseDeckResponse)
+@limiter.limit(_BUILD_MINUTE_LIMIT)
+@limiter.limit(_BUILD_DAILY_LIMIT)
+async def advise_deck(request: Request, payload: AdviseDeckRequest) -> AdviseDeckResponse:
+    """Suggest cards to add and cut for an existing deck (the deck itself is unchanged)."""
+    return await _guarded_llm_work(request, payload.turnstile_token, "advise", lambda p: app.state.builder.advise(p), payload)
 
 
 @app.post("/api/commanders/suggest", response_model=SuggestCommandersResponse)

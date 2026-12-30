@@ -92,6 +92,95 @@ export interface DeckFormValues {
 /** Form values for the "start from existing decklist" workflow. */
 export interface ExistingDeckFormValues extends DeckFormValues {
   decklist_text: string;
+  /** Also suggest lands to cut and add (tapped lands, extra basics -> duals). */
+  optimize_mana_base?: boolean;
+}
+
+export type AdviceMode = 'full' | 'more' | 'alter';
+
+/** An existing deck to suggest changes for; the server changes nothing. */
+export interface AdviseDeckPayload {
+  commander: string;
+  secondary_commander?: string;
+  bracket: BracketLevel;
+  prompt: string;
+  decklist: MagicCard[];
+  /** What the suggested additions may cost in total (USD). */
+  budget?: number;
+  optimize_mana_base?: boolean;
+  mode: AdviceMode;
+  query?: string;
+  query_description?: string;
+  query_offset?: number;
+  alteration?: string;
+  /** Cards already suggested or picked: never suggested again. */
+  exclude?: string[];
+  gamechangers: string[];
+  banned_list: string[];
+  turnstile_token?: string;
+}
+
+export interface AdviceCard {
+  card: MagicCard;
+  reason: string;
+  source: 'ai' | 'scryfall' | 'edhrec' | 'mana';
+  /** EDHREC play share with this commander, e.g. "edh 12%". */
+  played: string;
+  game_changer: boolean;
+}
+
+export interface AdviceQuery {
+  /** The search terms the AI wrote. */
+  query: string;
+  /** The search actually run (colors and format added). */
+  full_query: string;
+  /** The search in plain words. */
+  description: string;
+  offset: number;
+  total: number;
+  next_offset: number | null;
+  status: 'ok' | 'few' | 'none' | 'invalid' | 'exhausted' | 'failed';
+  message: string;
+}
+
+export interface AdviseDeckResponse {
+  mode: AdviceMode;
+  commander: MagicCard;
+  secondary_commander?: MagicCard | null;
+  bracket: BracketLevel;
+  /** The deck as sent, with card details ("full" answers only). */
+  decklist: MagicCard[];
+  summary: string;
+  query: AdviceQuery;
+  scryfall_adds: AdviceCard[];
+  ai_adds: AdviceCard[];
+  /** Ranked, best cut first; 20 are shown, more as additions are picked. */
+  cuts: AdviceCard[];
+  mana_cuts: AdviceCard[];
+  mana_adds: AdviceCard[];
+  notes: string[];
+  deck_gamechangers: string[];
+  gamechanger_limit: number | null;
+}
+
+/** The existing-deck tab's suggestions and picks, saved across a refresh. */
+export interface AdviceState {
+  /** The first ("full") answer: deck, cuts, lands. */
+  base: AdviseDeckResponse;
+  /** What the form sent, reused for refreshes. */
+  request: Pick<AdviseDeckPayload, 'commander' | 'secondary_commander' | 'bracket' | 'prompt' | 'budget'>;
+  /** The latest additions (replaced on each refresh). */
+  scryfallAdds: AdviceCard[];
+  aiAdds: AdviceCard[];
+  query: AdviceQuery;
+  /** Every card suggested so far, so refreshes bring new ones. */
+  shown: string[];
+  /** Picked additions, kept across refreshes (cards, not names, so they stay visible). */
+  pickedAdds: AdviceCard[];
+  /** Picked cuts by card name (nonland list and land list). */
+  pickedCuts: string[];
+  pickedManaCuts: string[];
+  pickedManaAdds: string[];
 }
 
 export interface BuildDeckPayload extends DeckFormValues {

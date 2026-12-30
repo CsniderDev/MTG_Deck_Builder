@@ -32,6 +32,10 @@ from ..models.schemas import (
     RevampDeckRequest,
     SuggestCommandersRequest,
     SuggestCommandersResponse,
+    AdviceCard,
+    AdviceQuery,
+    AdviseDeckRequest,
+    AdviseDeckResponse,
     WinCondition,
 )
 from .budget import (
@@ -72,6 +76,27 @@ from .concept_sources import (
     research_entries,
     theme_names,
 )
+from .deck_advice import (
+    ADD_COUNT,
+    AI_EXTRA,
+    CUT_COUNT,
+    CUT_SPARES,
+    SCRYFALL_PAGE,
+    SEARCH_LIMIT,
+    advice_card,
+    cares_about_landfall,
+    check_addition,
+    deck_lines,
+    edhrec_shares,
+    find,
+    index_by_name,
+    mana_advice,
+    merge_deck,
+    model_entries,
+    name_keys,
+    rank_cuts,
+    search_query,
+)
 from .deck_guide import clean_guide, deck_facts, facts_text, fallback_guide, find_win_conditions
 from .deck_roles import (
     JOB_ROLES,
@@ -98,6 +123,8 @@ from .land_base import (
     _swap_spells_for_basics,
 )
 from .decklist import (
+    DECK_SIZE,
+    DECK_SIZE_WITH_PARTNER,
     _card_matches_requested_name,
     _deck_size,
     _decklist_signature,
@@ -164,7 +191,7 @@ class DeckBuilderError(RuntimeError):
     pass
 
 
-def _rules_lists(request: BuildDeckRequest | RevampDeckRequest) -> tuple[set[str], set[str]]:
+def _rules_lists(request: BuildDeckRequest | RevampDeckRequest | AdviseDeckRequest) -> tuple[set[str], set[str]]:
     """The request's banned list and game-changer list, lower-cased.
 
     The frontend sends the live lists; if it couldn't fetch the game-changers, the
@@ -408,6 +435,213 @@ class DeckBuilder:
                 misfits.append(suggestion)
         kept = [s for s in found if s not in misfits]
         return kept or found
+
+    async def advise(self, request: AdviseDeckRequest) -> AdviseDeckResponse:
+        """Suggestions for an existing deck, which is left unchanged.
+
+        "full": the model writes a Scryfall search for the request (shown with its plain-
+        English description), picks its own cards and ranks cuts; the search's first
+        ``SCRYFALL_PAGE`` usable cards and enough model picks make ``ADD_COUNT`` additions.
+        "more" pages through the same search with fresh picks; "alter" changes the search.
+        Every card is checked on Scryfall (legal, in colors, not banned, not in the deck,
+        within the budget's per-card cap). Lands come from code when asked for.
+        """
+        if not self._llm.enabled:
+            raise DeckBuilderError("Deck suggestions need the LLM, which isn't configured.")
+        cache_key = "advise:" + hashlib.sha256(
+            json.dumps(request.model_dump(exclude={"turnstile_token"}), sort_keys=True, default=str).encode()
+        ).hexdigest()
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
+        full = request.mode == "full"
+        commander_card = await self._resolve_commander(request.commander)
+        secondary_card = await self._resolve_secondary_commander(commander_card, request.secondary_commander)
+        command_zone = self._combine_command_zone(commander_card, secondary_card)
+        command_cards = [c for c in (commander_card, secondary_card) if c]
+        command_names = {
+            name.lower()
+            for c in command_cards
+            for name in (str(c.get("name") or ""), str(c.get("name") or "").split(" // ")[0])
+            if name
+        }
+        identity = commander_identity(command_cards)
+        banned, gamechangers = _rules_lists(request)
+        gc_cap = gamechanger_limit(request.bracket)
+        deck = merge_deck(request.decklist, command_names)
+        if not deck:
+            raise DeckBuilderError("The decklist has no cards besides the commander.")
+        missing = [card for card in deck if not card.type_line]
+        if missing:
+            await self._hydrate_cards(missing)
+        unknown_cards = [card.name for card in deck if not card.type_line]
+        recommendations, _ = await self._fetch_edhrec(commander_card["name"])
+        shares = edhrec_shares(recommendations)
+        card_cap = add_card_cap(request.budget)
+        deck_keys = name_keys(card.name for card in deck) | name_keys(command_names)
+        blocked = deck_keys | name_keys(request.exclude)
+        notes: list[str] = []
+
+        write_query = request.mode != "more" or not request.query.strip()
+        raw = await self._llm.advise_deck(
+            commander=command_zone,
+            bracket=request.bracket,
+            bracket_description=BRACKET_DESCRIPTIONS[request.bracket],
+            request=request.prompt,
+            deck_lines=deck_lines(deck, shares),
+            add_count=ADD_COUNT + AI_EXTRA,
+            cut_count=CUT_COUNT + CUT_SPARES if full else 0,
+            card_cap=card_cap,
+            exclude=request.exclude[:150],
+            previous_query=request.query,
+            previous_description=request.query_description,
+            alteration=request.alteration if request.mode == "alter" else "",
+            write_query=write_query,
+        )
+        if raw is None:
+            reason = getattr(self._llm, "last_failure_reason", None) or "no response"
+            raise DeckBuilderError(f"Couldn't get suggestions ({reason}). Please try again.")
+
+        def checked(data: dict[str, Any], extra: set[str]) -> bool:
+            return check_addition(
+                data, identity, banned, command_names, extra, card_cap, request.bracket, gamechangers, gc_cap
+            ) is None
+
+        # The Scryfall list: the model's search, scoped to the deck's colors in code.
+        if write_query:
+            fragment = str(raw.get("scryfall_query") or "")
+            description = " ".join(str(raw.get("query_description") or "").split())[:300]
+            offset = 0
+        else:
+            fragment, description, offset = request.query, request.query_description, request.query_offset
+        terms, full_query = search_query(fragment, identity)
+        query = AdviceQuery(
+            query=terms or " ".join(fragment.split())[:200], full_query=full_query, description=description, offset=offset
+        )
+        scryfall_adds: list[AdviceCard] = []
+        if not terms:
+            query.status = "invalid"
+            query.message = "The AI's search couldn't be used, so its own picks fill the list. Try describing the change you want."
+        else:
+            try:
+                results = await self._scryfall.search(full_query, order="edhrec", limit=SEARCH_LIMIT)
+            except ScryfallError as exc:
+                results = None
+                query.status = "invalid"
+                query.message = f"Scryfall couldn't read this search ({exc}); the AI's picks fill the list."
+            except httpx.HTTPError as exc:
+                results = None
+                query.status = "failed"
+                query.message = f"Scryfall didn't answer ({type(exc).__name__}); the AI's picks fill the list."
+            if results is not None:
+                # Offsets count cards the deck could use, so pages stay put between refreshes.
+                eligible = [data for data in results if checked(data, deck_keys)]
+                query.total = len(eligible)
+                page = eligible[offset: offset + SCRYFALL_PAGE]
+                if offset + SCRYFALL_PAGE < len(eligible):
+                    query.next_offset = offset + SCRYFALL_PAGE
+                excluded = name_keys(request.exclude)
+                scryfall_adds = [
+                    advice_card(data, "", "scryfall", shares, gamechangers)
+                    for data in page
+                    if not (name_keys([str(data.get("name") or "")]) & excluded)
+                ]
+                if not results:
+                    query.status = "none"
+                    query.message = "No cards in your colors match this search, so the AI's picks fill the list."
+                elif not eligible:
+                    query.status = "none"
+                    query.message = (
+                        f"{len(results)} card(s) matched, but they're already in the deck, banned, over the "
+                        "budget or not allowed at this bracket. The AI's picks fill the list."
+                    )
+                elif not page:
+                    query.status = "exhausted"
+                    query.message = "That's every card this search finds. Change the search to see others."
+                elif offset == 0 and len(eligible) < SCRYFALL_PAGE:
+                    query.status = "few"
+                    query.message = f"Only {len(eligible)} card(s) match this search; the AI filled the rest."
+                elif query.next_offset is None and len(results) >= SEARCH_LIMIT:
+                    query.message = "These are the last of the search's most-played results."
+
+        # The model's own picks, as many as the search left room for.
+        ai_entries = model_entries(raw, "adds")
+        found = index_by_name(await self._scryfall.get_collection([n for n, _ in ai_entries])) if ai_entries else {}
+        taken = blocked | name_keys(a.card.name for a in scryfall_adds)
+        ai_adds: list[AdviceCard] = []
+        unknown = 0
+        for name, why in ai_entries:
+            if len(ai_adds) >= ADD_COUNT - len(scryfall_adds):
+                break
+            data = find(found, name)
+            if data is None:
+                unknown += 1
+                continue
+            if checked(data, taken):
+                ai_adds.append(advice_card(data, why, "ai", shares, gamechangers))
+                taken |= name_keys([str(data.get("name") or "")])
+        if unknown:
+            logger.info("Advice: %d model pick(s) unknown to Scryfall", unknown)
+
+        cuts: list[AdviceCard] = []
+        mana_cuts: list[AdviceCard] = []
+        mana_adds: list[AdviceCard] = []
+        if full:
+            cuts = rank_cuts(
+                model_entries(raw, "cuts"),
+                deck,
+                shares,
+                commander_card.get("name") or "the commander",
+                identity=identity,
+                banned=banned,
+            )
+            if unknown_cards:
+                notes.append(
+                    f"Scryfall doesn't know {', '.join(unknown_cards[:8])}"
+                    + (" and more" if len(unknown_cards) > 8 else "")
+                    + " - check the spelling; they're first in the cut list."
+                )
+            if request.optimize_mana_base:
+                lands = await self._fixing_lands(
+                    identity, [], {card.name.lower() for card in deck} | {n.lower() for n in request.exclude}, card_cap
+                )
+                if card_cap is not None:
+                    # An unknown price could be anything (Tropical Island has none in some prints).
+                    lands = [land for land in lands if price_of(land) is not None]
+                landfall = cares_about_landfall(str(command_zone.get("oracle_text") or ""), request.prompt)
+                mana_cuts, mana_adds, mana_notes = mana_advice(deck, lands, identity, request.bracket, landfall)
+                # Images and prices from the search results already fetched (no new requests).
+                fetched = {str(land.get("name") or "").lower(): land for land in lands}
+                await self._hydrate_cards([a.card for a in mana_adds], fetched)
+                notes.extend(mana_notes)
+            expected = DECK_SIZE_WITH_PARTNER if secondary_card else DECK_SIZE
+            size = sum(card.count or 1 for card in deck)
+            if size != expected:
+                notes.append(
+                    f"The list has {size} cards besides the commander{'s' if secondary_card else ''}; "
+                    f"a Commander deck needs {expected}."
+                )
+        if not scryfall_adds and not ai_adds:
+            notes.append("No new cards passed the checks this time - try changing the request or the budget.")
+        response = AdviseDeckResponse(
+            mode=request.mode,
+            commander=_to_card(commander_card),
+            secondary_commander=_to_card(secondary_card) if secondary_card else None,
+            bracket=request.bracket,
+            decklist=deck if full else [],
+            summary=" ".join(str(raw.get("summary") or "").split())[:600],
+            query=query,
+            scryfall_adds=scryfall_adds,
+            ai_adds=ai_adds,
+            cuts=cuts,
+            mana_cuts=mana_cuts,
+            mana_adds=mana_adds,
+            notes=notes,
+            deck_gamechangers=[card.name for card in deck if card.name.lower() in gamechangers],
+            gamechanger_limit=gc_cap,
+        )
+        self._cache_set(cache_key, response)  # type: ignore[arg-type]
+        return response
 
     async def build(self, request: BuildDeckRequest) -> DeckResponse:
         """Build a new deck: plan (LLM), gather a validated card pool, pick (LLM), assemble.

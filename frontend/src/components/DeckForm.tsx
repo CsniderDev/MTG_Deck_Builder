@@ -42,6 +42,7 @@ export default function DeckForm({
   const [prompt, setPrompt] = useState<string>(initial?.prompt ?? '');
   const [budget, setBudget] = useState<string>(initial?.budget != null ? String(initial.budget) : '');
   const [decklistText, setDecklistText] = useState<string>(initial?.decklist_text ?? '');
+  const [optimizeManaBase, setOptimizeManaBase] = useState<boolean>(initial?.optimize_mana_base ?? false);
   const [secondaryCommander, setSecondaryCommander] = useState<string>(initial?.secondary_commander ?? '');
   const [secondaryLabel, setSecondaryLabel] = useState<string>('');
   const [secondaryOptions, setSecondaryOptions] = useState<string[]>([]);
@@ -54,6 +55,7 @@ export default function DeckForm({
     setPrompt(initial?.prompt ?? '');
     setBudget(initial?.budget != null ? String(initial.budget) : '');
     setDecklistText(initial?.decklist_text ?? '');
+    setOptimizeManaBase(initial?.optimize_mana_base ?? false);
     setSecondaryCommander(initial?.secondary_commander ?? '');
   }, [initial, mode]);
 
@@ -71,11 +73,11 @@ export default function DeckForm({
       bracket,
       prompt,
       budget: parseBudget(budget),
-      ...(mode === 'existing' ? { decklist_text: decklistText } : {}),
+      ...(mode === 'existing' ? { decklist_text: decklistText, optimize_mana_base: optimizeManaBase } : {}),
     });
     // onDraftChange is a callback prop; reporting on its identity changes isn't needed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [commander, secondaryCommander, bracket, prompt, budget, decklistText, mode]);
+  }, [commander, secondaryCommander, bracket, prompt, budget, decklistText, optimizeManaBase, mode]);
 
   useEffect(() => {
     const trimmedCommander = commander.trim();
@@ -113,7 +115,7 @@ export default function DeckForm({
     event.preventDefault();
     if (waitingForCheck) return;
     if (!commander.trim()) return;
-    if (isExistingMode && (!prompt.trim() || !decklistText.trim())) return;
+    if (isExistingMode && !decklistText.trim()) return;
     const commonValues: DeckFormValues = {
       commander: commander.trim(),
       secondary_commander: secondaryCommander.trim() || undefined,
@@ -124,7 +126,11 @@ export default function DeckForm({
     const budgetValue = parseBudget(budget);
     if (budgetValue !== undefined) commonValues.budget = budgetValue;
     // Commander lines in a pasted list are dropped when App parses it (parseDecklistText).
-    onSubmit(isExistingMode ? { ...commonValues, decklist_text: decklistText.trim() } : commonValues);
+    onSubmit(
+      isExistingMode
+        ? { ...commonValues, decklist_text: decklistText.trim(), optimize_mana_base: optimizeManaBase }
+        : commonValues,
+    );
     // The token is single-use: get a fresh one for the next request.
     if (turnstileToken) setTurnstileReset((n) => n + 1);
   }
@@ -172,28 +178,28 @@ export default function DeckForm({
         id={isExistingMode ? 'existing-budget' : 'build-budget'}
         value={budget}
         onChange={setBudget}
-        label={isExistingMode ? 'Upgrade budget' : 'Budget'}
+        label={isExistingMode ? 'Budget for new cards' : 'Budget'}
         hint={
           isExistingMode
-            ? "Caps what the cards added cost, lands included. Cards taken out don't add to it."
+            ? 'What the cards you add may cost in total; no suggestion costs more than a quarter of it.'
             : 'Covers the whole deck: the command zone, the 99 and the basic lands.'
         }
         placeholder={
           isExistingMode
-            ? 'Blank: a budget in your request, or no limit'
+            ? 'Blank: no limit'
             : 'Blank: a budget in your concept, or no limit'
         }
       />
 
       <label className="field field--full">
-        <span>{isExistingMode ? 'What should the AI do to this deck?' : 'Deck concept / prompt'}</span>
+        <span>{isExistingMode ? 'What do you want from this deck? (optional)' : 'Deck concept / prompt'}</span>
         <textarea
           rows={isExistingMode ? 4 : 5}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder={
             isExistingMode
-              ? "e.g. 'Power this deck down to bracket 2, cut fast mana, and improve consistency on a budget.'"
+              ? "e.g. 'More ways to make tokens and sacrifice them' or 'cheaper removal'. Blank: general upgrades."
               : "Describe the deck you want. e.g. 'Superfriends with proliferate, lean into +1/+1 counters, avoid infinite combos, budget under $300.'"
           }
         />
@@ -211,21 +217,35 @@ export default function DeckForm({
         </label>
       )}
 
+      {isExistingMode && (
+        <label className="field field--full field--check">
+          <input
+            type="checkbox"
+            checked={optimizeManaBase}
+            onChange={(e) => setOptimizeManaBase(e.target.checked)}
+          />
+          <span>
+            Optimize the mana base
+            <small className="muted"> - also suggest lands to swap: tapped lands and extra basics for lands that fix your colors</small>
+          </span>
+        </label>
+      )}
+
       <div className="form-actions field--full">
         <TurnstileWidget
           onTokenChange={setTurnstileToken}
-          action={isExistingMode ? 'revamp' : 'build'}
+          action={isExistingMode ? 'advise' : 'build'}
           resetKey={turnstileReset}
         />
         <button
           type="submit"
           className="primary"
           disabled={
-            loading || waitingForCheck || !commander.trim() || (isExistingMode && (!prompt.trim() || !decklistText.trim()))
+            loading || waitingForCheck || !commander.trim() || (isExistingMode && !decklistText.trim())
           }
         >
           {loading && <span className="spinner" aria-hidden="true" />}
-          {loading ? (isExistingMode ? 'Updating deck…' : 'Building deck…') : (isExistingMode ? 'Revise decklist' : 'Build deck')}
+          {loading ? (isExistingMode ? 'Finding suggestions…' : 'Building deck…') : (isExistingMode ? 'Suggest changes' : 'Build deck')}
         </button>
         {!loading && waitingForCheck && (
             <p className="muted turnstile-wait" role="status">

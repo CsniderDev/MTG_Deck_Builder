@@ -26,8 +26,9 @@ describe('DeckForm', () => {
   it('renders a decklist textarea in existing-deck mode', () => {
     render(<DeckForm mode="existing" onSubmit={() => {}} loading={false} />);
     expect(screen.getByLabelText(/existing decklist/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/what should the ai do to this deck/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /revise decklist/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/what do you want from this deck/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/optimize the mana base/i)).not.toBeChecked();
+    expect(screen.getByRole('button', { name: /suggest changes/i })).toBeInTheDocument();
   });
 
   it('lists all five bracket options', () => {
@@ -73,10 +74,10 @@ describe('DeckForm', () => {
     expect(onSubmit.mock.calls[1][0]).not.toHaveProperty('budget');
   });
 
-  it('labels the budget box as an upgrade budget for existing decks', () => {
+  it('labels the budget box as a budget for new cards on existing decks', () => {
     render(<DeckForm mode="existing" onSubmit={() => {}} loading={false} />);
-    expect(screen.getByLabelText(/upgrade budget/i)).toBeInTheDocument();
-    expect(screen.getByText(/cards taken out don't add to it/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/budget for new cards/i)).toBeInTheDocument();
+    expect(screen.getByText(/no suggestion costs more than a quarter of it/i)).toBeInTheDocument();
   });
 
   it('disables submit while loading and shows loading copy', () => {
@@ -110,15 +111,27 @@ describe('DeckForm', () => {
     render(<DeckForm mode="existing" onSubmit={onSubmit} loading={false} />);
 
     await user.type(screen.getByLabelText(/commander/i), 'Atraxa');
-    await user.type(screen.getByLabelText(/what should the ai do to this deck/i), 'power it down');
+    await user.type(screen.getByLabelText(/what do you want from this deck/i), 'more counters');
     await user.type(screen.getByLabelText(/existing decklist/i), '1 Atraxa, Praetors\' Voice{enter}1 Sol Ring');
-    await user.click(screen.getByRole('button', { name: /revise decklist/i }));
+    await user.click(screen.getByLabelText(/optimize the mana base/i));
+    await user.click(screen.getByRole('button', { name: /suggest changes/i }));
 
     expect(onSubmit).toHaveBeenCalledWith({
       commander: 'Atraxa',
       bracket: 2,
-      prompt: 'power it down',
+      prompt: 'more counters',
       decklist_text: "1 Atraxa, Praetors' Voice\n1 Sol Ring",
+      optimize_mana_base: true,
     });
+  });
+
+  it('lets existing-deck mode submit without a request (general upgrades)', async () => {
+    const onSubmit = vi.fn();
+    const user = userEvent.setup();
+    render(<DeckForm mode="existing" onSubmit={onSubmit} loading={false} />);
+    await user.type(screen.getByLabelText(/commander/i), 'Atraxa');
+    await user.type(screen.getByLabelText(/existing decklist/i), '1 Sol Ring');
+    await user.click(screen.getByRole('button', { name: /suggest changes/i }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ prompt: '', optimize_mana_base: false }));
   });
 });

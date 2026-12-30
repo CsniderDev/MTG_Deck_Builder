@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import AccessCodeField from './components/AccessCodeField';
+import DeckAdvisor from './components/DeckAdvisor';
 import DeckForm from './components/DeckForm';
 import DeckResult from './components/DeckResult';
 import InspirationForm from './components/InspirationForm';
-import { buildDeck, fetchHealth, revampDeck, fetchBannedListAndGamechangers, suggestCommanders } from './api';
+import { adviseDeck, buildDeck, fetchHealth, revampDeck, fetchBannedListAndGamechangers, suggestCommanders } from './api';
+import { startAdvice, withRefresh } from './advice';
 import { loadSavedState, saveState, type SavedSession } from './persist';
 import type {
+  AdviceState,
   CommanderSuggestion,
   DeckFormMode,
   DeckFormValues,
@@ -195,6 +198,10 @@ export default function App(): React.ReactElement {
     saved.existingForm,
   );
   const [session, setSession] = useState<DeckSession | null>(saved.session);
+  // The existing-deck tab: suggestions for a pasted deck and the cards picked from them.
+  const [advice, setAdvice] = useState<AdviceState | null>(saved.advice);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const scrollToAdvice = useRef<boolean>(false);
   // Typed-but-unsubmitted form fields and change request, saved without re-rendering.
   const drafts = useRef<{ build: Partial<ExistingDeckFormValues> | null; existing: Partial<ExistingDeckFormValues> | null }>({
     build: saved.buildForm,
@@ -222,6 +229,11 @@ export default function App(): React.ReactElement {
       target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     });
   }, [newDeck]);
+  useEffect(() => {
+    if (!scrollToAdvice.current || !advice) return;
+    scrollToAdvice.current = false;
+    requestAnimationFrame(() => document.querySelector('.deck-advisor')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }));
+  }, [advice]);
   // Live banned / game-changer lists, sent with every build and revision. If the fetch
   // fails they stay empty and the server falls back to its bundled game-changer list.
   const [rulesLists, setRulesLists] = useState<{ banned_list: string[]; gamechangers: string[] }>({
@@ -230,8 +242,8 @@ export default function App(): React.ReactElement {
   });
 
   // Save the working state on every change, so a refresh or a closed tab restores it.
-  const latest = useRef({ workflow, session, newDeck, previousLibraryForCurrentDeck });
-  latest.current = { workflow, session, newDeck, previousLibraryForCurrentDeck };
+  const latest = useRef({ workflow, session, newDeck, previousLibraryForCurrentDeck, advice });
+  latest.current = { workflow, session, newDeck, previousLibraryForCurrentDeck, advice };
 
   function persist(): void {
     const current = latest.current;
@@ -246,10 +258,11 @@ export default function App(): React.ReactElement {
       changeRequest: changeRequestDraft.current,
       revampBudget: revampBudgetDraft.current,
       selectedCuts: selectedCutsDraft.current,
+      advice: current.advice,
     });
   }
 
-  useEffect(persist, [workflow, session, newDeck, previousLibraryForCurrentDeck]);
+  useEffect(persist, [workflow, session, newDeck, previousLibraryForCurrentDeck, advice]);
 
   // Closing or reloading the tab cancels the request in flight; the server sees the
   // disconnect and stops the build, LLM calls included.
@@ -350,37 +363,85 @@ export default function App(): React.ReactElement {
   }
 
   async function handleExistingDeckAction(values: ExistingDeckFormValues): Promise<void> {
-    /** Submit a pasted decklist plus requested changes through the revamp endpoint. */
+    /**
+     * Ask for suggestions for a pasted deck. The deck isn't changed: the player picks
+     * cards to add and cut, and the copied decklist applies the picks.
+     */
     setLoading(true);
     setError('');
     setExistingFormState(values);
     const controller = startRequest();
     try {
       const commanderNames = [values.commander, values.secondary_commander || ''];
-      const previousDecklist = parseDecklistText(values.decklist_text, commanderNames);
-      const result = await revampDeck({
+      const decklist = parseDecklistText(values.decklist_text, commanderNames);
+      if (!decklist.length) throw new Error("Couldn't read any cards from the decklist.");
+      const request: AdviceState['request'] = {
         commander: values.commander,
         secondary_commander: values.secondary_commander,
         bracket: values.bracket,
         prompt: values.prompt,
-        ...rulesLists,
-        turnstile_token: values.turnstile_token,
-        // The budget box on an imported deck caps what the revision adds.
-        upgrade_budget: values.budget,
-        previous_version: 0,
-        previous_decklist: previousDecklist,
-        change_request: values.prompt,
-      }, { signal: controller.signal });
-      scrollToReplacements.current = true;
-      setNewDeck(result);
-      setPreviousLibraryForCurrentDeck(previousDecklist.map((card) => cloneMagicCard(card)));
-      setSession({ mode: 'existing', values });
+        budget: values.budget,
+      };
+      const result = await adviseDeck(
+        {
+          ...request,
+          decklist,
+          optimize_mana_base: Boolean(values.optimize_mana_base),
+          mode: 'full',
+          ...rulesLists,
+          turnstile_token: values.turnstile_token,
+        },
+        { signal: controller.signal },
+      );
+      scrollToAdvice.current = true;
+      setAdvice(startAdvice(result, request));
     } catch (err) {
       if (controller.signal.aborted) return; // the page is closing
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       finishRequest(controller);
       setLoading(false);
+    }
+  }
+
+  async function handleAdviceRefresh(
+    mode: 'more' | 'alter',
+    alteration: string,
+    turnstileToken?: string,
+  ): Promise<boolean> {
+    /** New addition lists for the same deck; picked additions stay picked. */
+    if (!advice) return false;
+    setRefreshing(true);
+    setError('');
+    const controller = startRequest();
+    try {
+      const { query } = advice;
+      const exclude = Array.from(new Set([...advice.shown, ...advice.pickedAdds.map((a) => a.card.name)])).slice(-400);
+      const result = await adviseDeck(
+        {
+          ...advice.request,
+          // The deck as the first answer returned it (card details included, so the
+          // server doesn't look the cards up again).
+          decklist: advice.base.decklist,
+          mode,
+          query: query.query,
+          query_description: query.description,
+          query_offset: mode === 'more' ? Math.min(1000, query.next_offset ?? query.offset + 10) : 0,
+          alteration: mode === 'alter' ? alteration : '',
+          exclude,
+          ...rulesLists,
+          turnstile_token: turnstileToken,
+        },
+        { signal: controller.signal },
+      );
+      setAdvice((current) => (current ? withRefresh(current, result) : current));
+      return true;
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      finishRequest(controller);
+      setRefreshing(false);
     }
   }
 
@@ -519,7 +580,15 @@ export default function App(): React.ReactElement {
           />
         )}
         {error && <div className="error">{error}</div>}
-        {newDeck && (
+        {workflow === 'existing' && advice && (
+          <DeckAdvisor
+            advice={advice}
+            onChange={(update) => setAdvice((current) => (current ? update(current) : current))}
+            onRefresh={handleAdviceRefresh}
+            refreshing={refreshing}
+          />
+        )}
+        {workflow !== 'existing' && newDeck && (
           <DeckResult
             deck={newDeck}
             onRevamp={handleRevamp}

@@ -132,6 +132,87 @@ class RevampDeckRequest(BaseModel):
     plan: Optional[DeckPlan] = None
 
 
+class AdviseDeckRequest(BaseModel):
+    """An existing deck to suggest changes for: nothing is changed, the server returns
+    lists of cards to consider adding and cutting (and, optionally, lands)."""
+
+    commander: str = Field(..., min_length=1, max_length=200)
+    secondary_commander: Optional[str] = Field(default=None, max_length=200)
+    bracket: BracketLevel
+    # What the player wants from the deck; empty asks for general upgrades.
+    prompt: str = Field(default="", max_length=4000)
+    decklist: list[MagicCard] = Field(..., min_length=1, max_length=300)
+    # What the suggested additions may cost in total (USD); one card may use 25% of it.
+    budget: Optional[float] = Field(default=None, gt=0, le=100000)
+    optimize_mana_base: bool = False
+    # "full": first request (query, adds, cuts, lands). "more": the next page of the same
+    # Scryfall search plus new AI picks. "alter": a changed search and new AI picks.
+    mode: Literal["full", "more", "alter"] = "full"
+    # The Scryfall search terms from the previous answer ("more" and "alter").
+    query: str = Field(default="", max_length=200)
+    query_description: str = Field(default="", max_length=400)
+    query_offset: int = Field(default=0, ge=0, le=1000)
+    # How to change the search ("alter"), e.g. "only creatures" or "cheaper cards".
+    alteration: str = Field(default="", max_length=1000)
+    # Cards already suggested or picked: never suggested again.
+    exclude: list[str] = Field(default_factory=list, max_length=400)
+    gamechangers: list[str] = Field(default_factory=list, max_length=500)
+    banned_list: list[str] = Field(default_factory=list, max_length=500)
+    turnstile_token: Optional[str] = Field(default=None, max_length=4000)
+
+
+class AdviceCard(BaseModel):
+    """A card to consider adding or cutting, and why."""
+
+    card: MagicCard
+    reason: str = ""
+    # "ai" (the model's pick), "scryfall" (the search), "edhrec" (a low-play cut), "mana".
+    source: Literal["ai", "scryfall", "edhrec", "mana"] = "ai"
+    # EDHREC play share with this commander, e.g. "edh 12%" ("" when unknown).
+    played: str = ""
+    game_changer: bool = False
+
+
+class AdviceQuery(BaseModel):
+    """The Scryfall search behind the "from Scryfall" list."""
+
+    # The search terms the model wrote; the server adds color identity and format.
+    query: str = ""
+    full_query: str = ""
+    description: str = ""
+    offset: int = 0
+    # Cards the search found that could be suggested (after the deck, banned list,
+    # bracket and budget filters).
+    total: int = 0
+    next_offset: Optional[int] = None
+    # ok / few (under a page) / none (nothing matched) / invalid (unreadable or unsafe
+    # search) / exhausted (no more pages) / failed (Scryfall error).
+    status: Literal["ok", "few", "none", "invalid", "exhausted", "failed"] = "ok"
+    message: str = ""
+
+
+class AdviseDeckResponse(BaseModel):
+    mode: Literal["full", "more", "alter"] = "full"
+    commander: MagicCard
+    secondary_commander: Optional[MagicCard] = None
+    bracket: BracketLevel
+    # The deck as sent, with Scryfall details (only in "full" answers).
+    decklist: list[MagicCard] = Field(default_factory=list)
+    # The model's short read of the deck and the request.
+    summary: str = ""
+    query: AdviceQuery = Field(default_factory=AdviceQuery)
+    scryfall_adds: list[AdviceCard] = Field(default_factory=list)
+    ai_adds: list[AdviceCard] = Field(default_factory=list)
+    # Ranked best cut first; the UI shows the first 20 and more as additions are picked.
+    cuts: list[AdviceCard] = Field(default_factory=list)
+    mana_cuts: list[AdviceCard] = Field(default_factory=list)
+    mana_adds: list[AdviceCard] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    # Deck cards that are Game Changers, and the bracket's cap (None: no cap).
+    deck_gamechangers: list[str] = Field(default_factory=list)
+    gamechanger_limit: Optional[int] = None
+
+
 class WinCondition(BaseModel):
     """A card the deck wins with, and why it works in THIS deck."""
 

@@ -1,4 +1,6 @@
 import type {
+  AdviseDeckPayload,
+  AdviseDeckResponse,
   AutocompleteResponse,
   BannedListResponse,
   BuildDeckPayload,
@@ -90,6 +92,14 @@ export function suggestCommanders(
 ): Promise<SuggestCommandersResponse> {
   /** Ask for five commanders that fit a deck idea (the inspiration tab). */
   return postJson<SuggestCommandersResponse>('/api/commanders/suggest', payload, signal);
+}
+
+export function adviseDeck(
+  payload: AdviseDeckPayload,
+  { signal }: RequestOptions = {},
+): Promise<AdviseDeckResponse> {
+  /** Ask for cards to add and cut for an existing deck (the deck itself is unchanged). */
+  return postJson<AdviseDeckResponse>('/api/decks/advise', payload, signal);
 }
 
 export function fetchHealth(): Promise<HealthStatus> {

@@ -573,6 +573,86 @@ class LLMService:
         )
         return await self._generate_json(prompt)
 
+    async def advise_deck(
+        self,
+        commander: dict[str, Any],
+        bracket: int,
+        bracket_description: str,
+        request: str,
+        deck_lines: str,
+        add_count: int,
+        cut_count: int = 0,
+        card_cap: Optional[float] = None,
+        exclude: Iterable[str] = (),
+        previous_query: str = "",
+        previous_description: str = "",
+        alteration: str = "",
+        write_query: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """Suggestions for an existing deck, which stays unchanged: a Scryfall search for the
+        request (with a plain-English description), ``add_count`` cards to add and, when
+        ``cut_count`` is set, the deck's weakest cards ranked best cut first.
+
+        ``alteration`` asks for a changed search based on ``previous_query``; without
+        ``write_query`` the previous search is kept and only new picks are wanted.
+        """
+        if self._provider is None:
+            return None
+        ci = "".join(commander.get("color_identity") or []) or "C"
+        skip = [name for name in exclude if name]
+        goal = request.strip() or "No specific request: suggest the upgrades that most improve what the deck already does."
+        query_rules = ""
+        if write_query:
+            query_rules = (
+                "\nscryfall_query: Scryfall search terms that find cards for the request - o: (rules "
+                "text, the safest), t:, kw:, mv<=, pow>=, is:, -, and OR in parentheses; otag: only for "
+                "common tags (otag:ramp, otag:removal, otag:card-draw) - a made-up tag finds nothing. "
+                "No id:, c:, f:, format:, legal:, "
+                "order: or usd: (the server adds the deck's colors and Commander legality). Under 120 "
+                "characters, broad enough to find 30+ cards.\n"
+                "query_description: one plain-English sentence saying what the search finds, so the "
+                "player can ask for a change (e.g. \"Creatures that make tokens when they enter\").\n"
+            )
+            if alteration.strip():
+                query_rules += (
+                    f"Previous search: {previous_query or '(none)'}"
+                    + (f" ({previous_description})" if previous_description else "")
+                    + f"\nChange it as the player asks: {alteration.strip()}\n"
+                )
+        cut_rules = ""
+        if cut_count:
+            cut_rules = (
+                f"cuts: exactly {cut_count} different nonland cards FROM THE DECK, best cut first - "
+                "cards that don't serve the request or the deck's plan, are clunky or slow, or do a "
+                "job the deck has plenty of. Keep proven pieces (high 'played' shares) unless the "
+                "request rules them out. Never the commander.\n"
+            )
+        prompt = (
+            "You are a Magic: The Gathering Commander deck expert. The player wants SUGGESTIONS for "
+            "their deck; they will pick which changes to make.\n\n"
+            f"Commander: {commander.get('name')}\n"
+            f"Rules text: {commander.get('oracle_text') or '(none)'}\n"
+            f"Color identity: {ci}\n"
+            f"Bracket {bracket}: {bracket_description}\n"
+            f"Request: {goal}\n"
+            + (f"Each added card should cost at most ${card_cap:.2f}.\n" if card_cap else "")
+            + f"\nCurrent deck (count, name, roles, EDHREC play share):\n{deck_lines}\n\n"
+            + (f"Already suggested - don't repeat: {', '.join(skip)}\n\n" if skip else "")
+            + "Respond ONLY with a JSON object:\n{"
+            + ('"scryfall_query": "<terms>", "query_description": "<sentence>", ' if write_query else "")
+            + '"summary": "<2 sentences: what the deck does and what the suggestions aim for>", '
+            '"adds": [{"name": "<exact English card name>", "why": "<under 20 words>"}]'
+            + (', "cuts": [{"name": "<card in the deck>", "why": "<under 20 words>"}]' if cut_count else "")
+            + "}\n"
+            + query_rules
+            + f"adds: exactly {add_count} different cards NOT in the deck that do what the request asks, "
+            f"legal in Commander, color identity within {ci}, best first. Include some recent cards. "
+            "No basic lands.\n"
+            + cut_rules
+            + "A why names what the card does in THIS deck - no vague praise (powerful, synergy).\n"
+        )
+        return await self._generate_json(prompt)
+
     async def write_guide(
         self,
         commander: dict[str, Any],

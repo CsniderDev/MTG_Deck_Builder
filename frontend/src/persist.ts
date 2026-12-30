@@ -1,4 +1,5 @@
 import type {
+  AdviceState,
   DeckFormMode,
   DeckFormValues,
   DeckResponse,
@@ -31,6 +32,8 @@ export interface SavedState {
   revampBudget: string;
   /** Cards picked to cut in the next revision. */
   selectedCuts: string[];
+  /** The existing-deck tab's suggestions and the cards picked from them. */
+  advice: AdviceState | null;
 }
 
 export const STORAGE_KEY = 'mtg_deck_forge_state_v1';
@@ -46,6 +49,7 @@ export const EMPTY_STATE: SavedState = {
   changeRequest: '',
   revampBudget: '',
   selectedCuts: [],
+  advice: null,
 };
 
 function withoutToken<T extends { turnstile_token?: string } | null>(values: T): T {
@@ -53,6 +57,24 @@ function withoutToken<T extends { turnstile_token?: string } | null>(values: T):
   if (!values) return values;
   const { turnstile_token: _unused, ...rest } = values;
   return rest as T;
+}
+
+function validAdvice(raw: unknown): AdviceState | null {
+  /** Saved suggestions, or null when missing or from an older version of the app. */
+  const advice = raw as Partial<AdviceState> | null | undefined;
+  if (!advice || typeof advice !== 'object' || !advice.base || !Array.isArray(advice.base.decklist)) return null;
+  const names = (list: unknown): string[] =>
+    Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string') : [];
+  return {
+    ...(advice as AdviceState),
+    scryfallAdds: Array.isArray(advice.scryfallAdds) ? advice.scryfallAdds : [],
+    aiAdds: Array.isArray(advice.aiAdds) ? advice.aiAdds : [],
+    pickedAdds: Array.isArray(advice.pickedAdds) ? advice.pickedAdds : [],
+    shown: names(advice.shown),
+    pickedCuts: names(advice.pickedCuts),
+    pickedManaCuts: names(advice.pickedManaCuts),
+    pickedManaAdds: names(advice.pickedManaAdds),
+  };
 }
 
 export function loadSavedState(): SavedState {
@@ -80,6 +102,7 @@ export function loadSavedState(): SavedState {
         deck && Array.isArray(parsed.selectedCuts)
           ? parsed.selectedCuts.filter((name): name is string => typeof name === 'string')
           : [],
+      advice: validAdvice(parsed.advice),
     };
   } catch {
     return EMPTY_STATE;

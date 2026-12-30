@@ -352,3 +352,17 @@ def test_suggest_commanders_route_needs_the_llm(client):
     assert response.status_code == 400
     assert "needs the LLM" in response.json()["detail"]
     assert client.post("/api/commanders/suggest", json={"prompt": ""}).status_code == 422
+
+
+def test_advise_route_needs_the_llm_and_limits_fields(client):
+    deck = [{"name": "Sol Ring", "count": 1}]
+    response = client.post(
+        "/api/decks/advise", json={"commander": "Tatyova, Benthic Druid", "bracket": 3, "decklist": deck}
+    )
+    assert response.status_code == 400
+    assert "need the LLM" in response.json()["detail"]
+    assert client.post("/api/decks/advise", json={"commander": "x", "bracket": 3, "decklist": []}).status_code == 422
+    too_long = {"commander": "x", "bracket": 3, "decklist": deck, "alteration": "a" * 1001}
+    assert client.post("/api/decks/advise", json=too_long).status_code == 422
+    bad_mode = {"commander": "x", "bracket": 3, "decklist": deck, "mode": "edit"}
+    assert client.post("/api/decks/advise", json=bad_mode).status_code == 422

@@ -16,7 +16,7 @@ OpenAI/ChatGPT, chosen by `LLM_PROVIDER` — (LLM-guided card selection) behind 
 
 `README.md` documents the original single-commander build/revamp flow in detail (API shapes, bracket table,
 per-file reference) and is still broadly accurate, but the code has since grown partner/background commanders,
-a live banned-list/game-changers fetch, an "existing decklist" revamp workflow, LLM substitution tracking, and
+a live banned-list/game-changers fetch, an "existing decklist" suggestions workflow, LLM substitution tracking, and
 (most recently) a layer of abuse/cost protection — none of which are in the README yet. Treat the README as a
 good primer and this file plus the source as the source of truth for anything that conflicts. See `SECURITY.md`
 for the full rundown of the protections below plus the manual deployment steps they don't cover (Cloudflare,
@@ -81,7 +81,8 @@ React + TS (Vite, 5173)              FastAPI (uvicorn, 8000)
    |  existing-decklist vs inspiration  +- /api/decks/build
    +- InspirationForm                   +- /api/commanders/suggest
    +- DeckForm                          +- /api/decks/revamp
-   |   +- CommanderAutocomplete         +- /api/cards/autocomplete
+   |   +- CommanderAutocomplete         +- /api/decks/advise
+   +- DeckAdvisor (existing tab)        +- /api/cards/autocomplete
    +- DeckResult                        +- /api/cards/commander-options
        +- DeckStats (recharts)          +- /api/banned
        +- DeckDiff (substitutions)      +- /api/gamechangers
@@ -100,9 +101,34 @@ React + TS (Vite, 5173)              FastAPI (uvicorn, 8000)
   the heuristic path runs.
 - **`POST /api/decks/revamp`** — takes a `previous_decklist` plus a `change_request` and asks Gemini to edit it,
   returning `previous_version + 1` (or the same version if the decklist didn't actually change, per
-  `_decklist_signature`). This endpoint is reused by the frontend's "start from existing decklist" workflow
-  (`App.tsx` → `handleExistingDeckAction`), which parses a pasted plain-text decklist into `MagicCard[]` and
-  calls `revamp` with `previous_version: 0`.
+  `_decklist_signature`). The frontend uses it only for the revamp panel under a built deck.
+- **`POST /api/decks/advise`** — suggestions for a pasted deck, which is never changed (below).
+
+### Starting from an existing decklist (suggestions, not edits)
+
+The "Start from existing decklist" tab (`DeckForm` mode `'existing'`, Turnstile action `advise`) sends the
+pasted list (`parseDecklistText`), an optional request, a "budget for new cards" and an "Optimize the mana
+base" box to **`POST /api/decks/advise`** (same guards and limits as build). `DeckBuilder.advise` (helpers in
+`services/deck_advice.py`) makes one LLM call (`LLMService.advise_deck`) that returns:
+- `scryfall_query` + `query_description`: search terms for the request and the same in plain words (shown
+  with the terms and an "Open on Scryfall" link). `strip_scope_terms` removes id/format/legality terms the
+  model adds anyway, `search_query` scopes it (`(terms) -t:basic id<=.. f:commander`); results are checked
+  (`check_addition`: legal, in colors, not banned or in the deck, under `add_card_cap`, no mass land denial
+  below bracket 5, no Game Changers at a 0 cap) and paged `SCRYFALL_PAGE` (10) at a time. `AdviceQuery.status`
+  says when the search found few (`few`), nothing (`none`), was unusable (`invalid`) or ran out (`exhausted`);
+  the model's picks then fill the gap;
+- `adds`: the model's picks (checked the same way), enough to make `ADD_COUNT` (20) with the search's;
+- `cuts` (first request only): ranked by `rank_cuts` - cards that can't stay (unknown to Scryfall, banned,
+  off-color) first, then the model's cuts, then the least-played cards on EDHREC (`edhrec_shares`); a model
+  cut of a card `PROVEN_SHARE` (50%+) of the commander's decks play goes last (models call Sol Ring generic).
+  `CUT_COUNT` + `CUT_SPARES` (40) come back.
+- With the mana box: `mana_advice` runs the build's `mana_base_swaps`/`basics_to_duals` on a copy and returns
+  the land cuts (with counts for basics) and adds; land-fetching lands stay in landfall decks.
+`mode: "more"` reuses the query at `query_offset` and asks only for new picks; `"alter"` sends the old query
+and the player's change for a new one. `exclude` lists every card shown so far. The frontend (`advice.ts`,
+`DeckAdvisor.tsx`, state `AdviceState` saved by `persist.ts`) keeps picked additions across refreshes, shows
+`max(CUT_COUNT, picked additions)` cuts (`visibleCuts`), and builds a live preview, stats and the copied list
+from the picks (`finalDecklist`, `advisedDeckText`), with deck-size, budget and Game Changer warnings.
 
 ### Starting from an idea (no commander)
 
@@ -317,7 +343,7 @@ state budget totals are dropped; the server reports the real total.
 **The budget box overrides that** (`BuildDeckRequest.budget`, `RevampDeckRequest.upgrade_budget`; empty =
 the rules above, and the placeholder says so). A build's box covers the WHOLE deck: the 99's cap is the box
 minus the commanders' prices (at least `MIN_BUDGET`), the prompts get `commander_cost`, and the note reports
-"the deck costs $X of your $Y budget". A revision's box (the existing-decklist form, or the revamp panel)
+"the deck costs $X of your $Y budget". A revision's box (the revamp panel)
 caps only what the revision ADDS - LLM swaps, role refills, mana-base and basics-to-duals lands, land-floor
 basics - and cuts free up nothing: a $50 cut leaves a $200 upgrade budget at $200. `ctx.budget` is then None
 (the deck's own cap waits on the plan, `ctx.plan_budget`), candidates use `add_card_cap` (25% of it per
@@ -495,7 +521,7 @@ and safe for local dev — nothing here requires configuration to keep working.
 **Deployment guards** (`backend/app/guards.py`; table and setup in `SECURITY.md`). Both LLM routes go
 through `main._guarded_llm_work`: `check_origin` (allowed `FRONTEND_ORIGIN` only; on with
 `APP_ENV=production` or `ENFORCE_ORIGIN`), the access code, `verify_turnstile` (also checks the token's
-hostname against `FRONTEND_ORIGIN` and its action, `build`/`revamp`), then `build_slots.acquire`
+hostname against `FRONTEND_ORIGIN` and its action, `build`/`revamp`/`advise`), then `build_slots.acquire`
 (`BuildSlots`: one running build per client, `MAX_CONCURRENT_BUILDS` overall; refused, never queued) and
 `llm.llm_call_scope(LLM_MAX_CALLS_PER_REQUEST)`, a ContextVar count that `_generate_json` checks; it is set
 before `_run_while_connected` starts the task so the task's copied context shares it. `LLMService` also

@@ -8,7 +8,7 @@ work, ``main.py`` runs these checks (cheapest first):
 3. ``check_origin`` - the browser's ``Origin`` must be one of ``FRONTEND_ORIGIN``.
 4. The optional shared access code.
 5. ``verify_turnstile`` - a single-use Cloudflare Turnstile token, issued to a person who
-   loaded the site on one of the allowed hostnames, for this action (build/revamp).
+   loaded the site on one of the allowed hostnames, for this action (build/revamp/advise).
 6. ``BuildSlots`` - one running build per client and ``MAX_CONCURRENT_BUILDS`` overall.
 
 Inside the build, ``LLMService`` adds a per-request call cap and daily call and token

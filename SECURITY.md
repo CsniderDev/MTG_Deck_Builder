@@ -1,6 +1,7 @@
 # Security & cost-abuse protections
 
-Only two endpoints spend LLM tokens: `POST /api/decks/build` and `POST /api/decks/revamp`.
+Only four endpoints spend LLM tokens: `POST /api/decks/build`, `POST /api/decks/revamp`, `POST /api/decks/advise`
+and `POST /api/commanders/suggest`, and all four run through the same guards below.
 Everything below exists to make sure those run only for real deck requests from the
 site, and that even a request that gets through can only spend a bounded amount.
 
@@ -19,7 +20,7 @@ provider-side spending limit (step 2 of the setup) is the hard ceiling on your c
 | 2 | Per-IP rate limits: 60/min on every route, 5/min and `DAILY_IP_LIMIT`/day (50) on build/revamp | one client hammering the API | as good as the client IP (see below) |
 | 3 | Origin check: `Origin` must be one of `FRONTEND_ORIGIN` (always on in production) | other websites using visitors' browsers; careless scripts | best effort (scripts can forge `Origin`) |
 | 4 | Access code (optional, `ACCESS_CODE`) | anyone without the code | hard limit for a private site |
-| 5 | Turnstile: token must be valid, unused, issued on your site's hostname, for this action (`build`/`revamp`) | bots and scripts | strong: every request costs a solved challenge |
+| 5 | Turnstile: token must be valid, unused, issued on your site's hostname, for this action (`build`/`revamp`/`advise`) | bots and scripts | strong: every request costs a solved challenge |
 | 6 | Build slots: 1 running build per client, `MAX_CONCURRENT_BUILDS` (3) overall; extra requests get 429/503 at once | bursts, parallel floods | hard limit |
 | 7 | Per-request LLM call cap (`LLM_MAX_CALLS_PER_REQUEST`, 8; a build makes ~5) | a bug or crafted request looping LLM calls | hard limit |
 | 8 | Daily LLM call budget (`LLM_DAILY_CALL_LIMIT`, 300) and token budget (`LLM_DAILY_TOKEN_LIMIT`, 2M) shared by everyone. A call reserves its prompt (~4 characters per token) before it's sent, then is charged what the vendor reports billing - thinking tokens included, which never show in the reply text | total daily spend | hard limit, per server process |

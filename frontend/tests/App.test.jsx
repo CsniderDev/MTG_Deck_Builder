@@ -26,6 +26,48 @@ function makeDeckPayload(version = 1, commanderName = 'Atraxa, Praetors\' Voice'
   };
 }
 
+const QUERY = {
+  query: 'o:"+1/+1 counter"',
+  full_query: '(o:"+1/+1 counter") -t:basic id<=wubg f:commander',
+  description: 'Cards that add +1/+1 counters',
+  offset: 0,
+  total: 30,
+  next_offset: 10,
+  status: 'ok',
+  message: '',
+};
+
+function advice(name, source, extra = {}) {
+  return { card: { name, count: 1, price: '1.00', type_line: 'Enchantment' }, reason: `${name} helps.`, source, played: '', game_changer: false, ...extra };
+}
+
+function makeAdvicePayload(overrides = {}) {
+  return {
+    mode: 'full',
+    commander: { name: "Atraxa, Praetors' Voice", count: 1, category: 'Commander', color_identity: ['W', 'U', 'B', 'G'] },
+    bracket: 2,
+    decklist: [
+      { name: 'Sol Ring', count: 1, type_line: 'Artifact', price: '1.00' },
+      { name: 'Pongify', count: 1, type_line: 'Instant', price: '0.50' },
+    ],
+    summary: 'A counters deck.',
+    query: QUERY,
+    scryfall_adds: [advice('Doubling Season', 'scryfall')],
+    ai_adds: [advice('Branching Evolution', 'ai')],
+    cuts: [advice('Pongify', 'ai', { card: { name: 'Pongify', count: 1, type_line: 'Instant' } })],
+    mana_cuts: [],
+    mana_adds: [],
+    notes: [],
+    deck_gamechangers: [],
+    gamechanger_limit: 0,
+    ...overrides,
+  };
+}
+
+function adviseBodies(fetchSpy) {
+  return fetchSpy.mock.calls.filter((call) => call[0] === '/api/decks/advise').map((call) => JSON.parse(call[1].body));
+}
+
 function urlOf(input) {
   return typeof input === 'string' ? input : input?.url ?? '';
 }
@@ -267,11 +309,11 @@ describe('App', () => {
     expect(await screen.findByText(/'Foo' is not a valid commander\./)).toBeInTheDocument();
   });
 
-  it('can start from an existing decklist and call the revamp endpoint directly', async () => {
+  it('asks for suggestions for an existing decklist instead of changing it', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
         ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
-        ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(1))],
+        ['/api/decks/advise', () => jsonResponse(makeAdvicePayload())],
         [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
       ]),
     );
@@ -282,31 +324,88 @@ describe('App', () => {
 
     await user.click(screen.getByRole('tab', { name: /start from existing decklist/i }));
     await user.type(screen.getByLabelText(/commander/i), 'Atraxa');
-    await user.type(screen.getByLabelText(/what should the ai do to this deck/i), 'power it down');
-    await user.type(screen.getByLabelText(/upgrade budget/i), '200');
+    await user.type(screen.getByLabelText(/what do you want from this deck/i), 'more counters');
+    await user.type(screen.getByLabelText(/budget for new cards/i), '200');
     await user.type(screen.getByLabelText(/existing decklist/i), '1 Atraxa, Praetors\' Voice{enter}1 Sol Ring');
-    await user.click(screen.getByRole('button', { name: /revise decklist/i }));
+    await user.click(screen.getByLabelText(/optimize the mana base/i));
+    await user.click(screen.getByRole('button', { name: /suggest changes/i }));
 
-    expect(await screen.findByText(/v1/)).toBeInTheDocument();
-    expect(fetchSpy).toHaveBeenCalledWith(
-      '/api/decks/revamp',
-      expect.objectContaining({ method: 'POST' }),
-    );
-    const body = JSON.parse(fetchSpy.mock.calls.find((call) => call[0] === '/api/decks/revamp')[1].body);
+    expect(await screen.findByRole('heading', { name: /suggestions for atraxa/i })).toBeInTheDocument();
+    expect(fetchSpy.mock.calls.some((call) => call[0] === '/api/decks/revamp')).toBe(false);
+    const body = adviseBodies(fetchSpy)[0];
     expect(body.commander).toBe('Atraxa');
-    expect(body.previous_version).toBe(0);
-    expect(body.change_request).toBe('power it down');
-    expect(body.previous_decklist).toEqual([{ name: 'Sol Ring', count: 1 }]);
-    // The budget box caps what the revision adds.
-    expect(body.upgrade_budget).toBe(200);
-    expect(body).not.toHaveProperty('budget');
+    expect(body.mode).toBe('full');
+    expect(body.prompt).toBe('more counters');
+    expect(body.decklist).toEqual([{ name: 'Sol Ring', count: 1 }]);
+    expect(body.budget).toBe(200);
+    expect(body.optimize_mana_base).toBe(true);
+    // The search is described in words, with its terms and a link to Scryfall.
+    expect(screen.getByText(/cards that add \+1\/\+1 counters/i)).toBeInTheDocument();
+    expect(screen.getByText('o:"+1/+1 counter"')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /open on scryfall/i })).toHaveAttribute(
+      'href',
+      expect.stringContaining('scryfall.com/search?q='),
+    );
+  });
+
+  it('applies picked additions and cuts to the copied decklist and keeps picks across refreshes', async () => {
+    let calls = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      routedFetch([
+        ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
+        ['/api/decks/advise', () => {
+          calls += 1;
+          return jsonResponse(calls === 1 ? makeAdvicePayload() : makeAdvicePayload({
+            mode: 'more',
+            decklist: [],
+            cuts: [],
+            scryfall_adds: [advice('Hardened Scales', 'scryfall')],
+            ai_adds: [advice('Ozolith, the Shattered Spire', 'ai')],
+            query: { ...QUERY, offset: 10, next_offset: null },
+          }));
+        }],
+        [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
+      ]),
+    );
+    const user = userEvent.setup();
+    // userEvent.setup() installs its own clipboard, so spy after it.
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    render(<App />);
+    await screen.findByText(/with gemini guidance/i);
+    await user.click(screen.getByRole('tab', { name: /start from existing decklist/i }));
+    await user.type(screen.getByLabelText(/commander/i), 'Atraxa');
+    await user.type(screen.getByLabelText(/existing decklist/i), '1 Sol Ring{enter}1 Pongify');
+    await user.click(screen.getByRole('button', { name: /suggest changes/i }));
+    await screen.findByRole('heading', { name: /suggestions for atraxa/i });
+
+    await user.click(screen.getByRole('button', { name: 'Add Doubling Season' }));
+    await user.click(screen.getByRole('button', { name: 'Cut Pongify' }));
+    expect(screen.getByText(/1 to add · 1 to cut/)).toBeInTheDocument();
+
+    // A refresh replaces the lists but the picked card stays picked.
+    await user.click(screen.getByRole('button', { name: /more suggestions/i }));
+    await screen.findByText('Hardened Scales');
+    const refresh = adviseBodies(fetchSpy)[1];
+    expect(refresh.mode).toBe('more');
+    expect(refresh.query).toBe('o:"+1/+1 counter"');
+    expect(refresh.query_offset).toBe(10);
+    expect(refresh.exclude).toEqual(expect.arrayContaining(['Doubling Season', 'Branching Evolution']));
+    expect(screen.getByRole('region', { name: /picked to add/i })).toHaveTextContent('Doubling Season');
+
+    await user.click(screen.getByRole('button', { name: /copy decklist/i }));
+    const text = writeText.mock.calls[0][0];
+    expect(text).toContain('// COMMANDER\n1 Atraxa, Praetors\' Voice');
+    expect(text).toContain('1 Doubling Season');
+    expect(text).toContain('1 Sol Ring');
+    expect(text).not.toContain('Pongify');
   });
 
   it('strips trailing set code and collector number noise from pasted decklists', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
         ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
-        ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(1))],
+        ['/api/decks/advise', () => jsonResponse(makeAdvicePayload())],
         [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
       ]),
     );
@@ -317,16 +416,14 @@ describe('App', () => {
 
     await user.click(screen.getByRole('tab', { name: /start from existing decklist/i }));
     await user.type(screen.getByLabelText(/commander/i), 'Atraxa');
-    await user.type(screen.getByLabelText(/what should the ai do to this deck/i), 'clean this up');
     await user.type(
       screen.getByLabelText(/existing decklist/i),
       '1 Atraxa, Praetors\' Voice [ONE] 001{enter}1 Sol Ring (OTJ) 251{enter}1 Arcane Signet [MKM]148*',
     );
-    await user.click(screen.getByRole('button', { name: /revise decklist/i }));
+    await user.click(screen.getByRole('button', { name: /suggest changes/i }));
 
-    await screen.findByText(/v1/);
-    const body = JSON.parse(fetchSpy.mock.calls.find((call) => call[0] === '/api/decks/revamp')[1].body);
-    expect(body.previous_decklist).toEqual([
+    await screen.findByRole('heading', { name: /suggestions for/i });
+    expect(adviseBodies(fetchSpy)[0].decklist).toEqual([
       { name: 'Sol Ring', count: 1 },
       { name: 'Arcane Signet', count: 1 },
     ]);
@@ -336,7 +433,7 @@ describe('App', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
       routedFetch([
         ['/api/health', jsonResponse({ status: 'ok', llm_enabled: true, llm_provider: 'Gemini' })],
-        ['/api/decks/revamp', () => jsonResponse(makeDeckPayload(1))],
+        ['/api/decks/advise', () => jsonResponse(makeAdvicePayload())],
         [/\/api\/cards\/autocomplete/, jsonResponse({ suggestions: [] })],
       ]),
     );
@@ -347,7 +444,6 @@ describe('App', () => {
 
     await user.click(screen.getByRole('tab', { name: /start from existing decklist/i }));
     await user.type(screen.getByLabelText(/commander/i), "Caesar, Legion's Emperor");
-    await user.type(screen.getByLabelText(/what should the ai do to this deck/i), 'clean this up');
     await user.click(screen.getByLabelText(/existing decklist/i));
     await user.paste(
       [
@@ -360,11 +456,10 @@ describe('App', () => {
         '12 Mountain (PIP) 323',
       ].join('\n'),
     );
-    await user.click(screen.getByRole('button', { name: /revise decklist/i }));
+    await user.click(screen.getByRole('button', { name: /suggest changes/i }));
 
-    await screen.findByText(/v1/);
-    const body = JSON.parse(fetchSpy.mock.calls.find((call) => call[0] === '/api/decks/revamp')[1].body);
-    expect(body.previous_decklist).toEqual([
+    await screen.findByRole('heading', { name: /suggestions for/i });
+    expect(adviseBodies(fetchSpy)[0].decklist).toEqual([
       { name: 'Vandalblast', count: 1 },
       { name: 'Lightning Bolt', count: 1 },
       { name: 'Fire // Ice', count: 1 },

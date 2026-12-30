@@ -446,3 +446,37 @@ async def test_failure_reason_cleared_on_success(monkeypatch):
     assert svc.last_failure_reason is not None
     assert await svc._generate_json("prompt") is not None
     assert svc.last_failure_reason is None
+
+
+async def test_advise_prompt_asks_for_a_search_picks_and_cuts(monkeypatch):
+    svc = _service_with_fake(monkeypatch, ['{"adds": []}', '{"adds": []}'])
+    prompts = []
+    original = svc._provider.generate_json_text
+
+    async def capture(prompt):
+        prompts.append(prompt)
+        return await original(prompt)
+
+    svc._provider.generate_json_text = capture
+    commander = {"name": "Tatyova", "oracle_text": "Landfall", "color_identity": ["G", "U"]}
+    await svc.advise_deck(
+        commander=commander, bracket=3, bracket_description="Clash", request="more landfall",
+        deck_lines="1 Sol Ring (roles: ramp)", add_count=24, cut_count=40, card_cap=25.0,
+        exclude=["Shown Card"], previous_query="o:landfall", alteration="only creatures",
+    )
+    full = prompts[0]
+    assert "Request: more landfall" in full and "1 Sol Ring (roles: ramp)" in full
+    assert "scryfall_query" in full and "query_description" in full
+    assert "exactly 24 different cards NOT in the deck" in full
+    assert "exactly 40 different nonland cards FROM THE DECK" in full
+    assert "Already suggested - don't repeat: Shown Card" in full
+    assert "Previous search: o:landfall" in full and "only creatures" in full
+    assert "at most $25.00" in full
+
+    await svc.advise_deck(
+        commander=commander, bracket=3, bracket_description="Clash", request="",
+        deck_lines="1 Sol Ring", add_count=24, write_query=False,
+    )
+    more = prompts[1]
+    assert "scryfall_query" not in more and '"cuts"' not in more
+    assert "No specific request" in more

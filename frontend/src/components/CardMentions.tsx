@@ -38,7 +38,7 @@ export function buildCardIndex(cards: MagicCard[]): CardIndex {
   return { pattern, byName };
 }
 
-function CardMention({ card, children }: { card: MagicCard; children: React.ReactNode }): React.ReactElement {
+export function CardMention({ card, children }: { card: MagicCard; children: React.ReactNode }): React.ReactElement {
   const [open, setOpen] = useState<boolean>(false);
   const normal = imageUrl(card, 'normal');
   const large = imageUrl(card, 'large');
